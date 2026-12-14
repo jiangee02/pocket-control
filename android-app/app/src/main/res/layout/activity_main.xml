@@ -318,6 +318,7 @@
                 android:maxLength="5" />
 
             <TextView
+                android:id="@+id/lbMode"
                 style="@style/FieldLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

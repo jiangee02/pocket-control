@@ -115,7 +115,7 @@ class SessionService : Service() {
 
     /** 直连模式无观看者时暂停编码省电；中继模式需常驻推流供主控随时加入 */
     private fun updateEncoderPause() {
-        val hasViewer = Pref.mode == "relay" || streamClients.isNotEmpty()
+        val hasViewer = hasViewer()
         encoder?.setPaused(!hasViewer)
     }
 
@@ -378,7 +378,8 @@ class SessionService : Service() {
         encoder?.start()
         updateEncoderPause()   // 直连且尚无主控：先暂停编码，等主控连上再恢复（省电）
 
-        if (Pref.mode == "relay") {
+        // 中继未启用时 Pref.mode 恒为 direct，这里再显式判一次开关，避免以后误改 Pref 导致直连被绕过
+        if (Pref.relayEnabled && Pref.mode == "relay") {
             pushUi("starting", "正在连接中继…")
             relay = RelayClient(Pref.relayUrl, Pref.relaySecret, this).also { it.connect() }
         } else {
@@ -487,7 +488,13 @@ class SessionService : Service() {
         return try {
             val enc = Crypt.encrypt(k, text.toByteArray(Charsets.UTF_8))
             JSONObject().put("t", "enc").put("d", Crypt.b64(enc)).toString()
-        } catch (e: Exception) { text }
+        } catch (e: Exception) {
+            // 加密失败绝不能退回明文：明文一发出，主控会把「剪贴板内容 / 文件回执 / 输入框文本」
+            // 当成正常消息接收，端到端加密静默失效而用户完全看不出来。
+            // 这里改发一条无内容标记，主控忽略未知类型，同时记一条日志便于排查。
+            log("消息加密失败，已丢弃一条下行文本：${e.message}")
+            "{\"t\":\"enc-fail\"}"
+        }
     }
 
     fun unwrapText(wrapped: String): String? = try {
@@ -669,7 +676,9 @@ class SessionService : Service() {
         lastLagWarnAt = now
         log("编码延迟偏高（约 ${lag}ms）：画面会比手指慢半拍，可把画质调低一档")
     }
-    private fun hasViewer() = Pref.mode == "relay" || streamClients.isNotEmpty() ||
+    // 中继模式下永远「有观看者」（无法感知中继侧是否有人），只能一直编码；
+    // 直连模式按实际的流/WS 连接判断，没人看就暂停编码省电。
+    private fun hasViewer() = (Pref.relayEnabled && Pref.mode == "relay") || streamClients.isNotEmpty() ||
         (server?.clients?.isNotEmpty() == true)
 
     private fun startImeWatch() {
@@ -717,7 +726,8 @@ class SessionService : Service() {
         val r = Runnable {
             goneGrace = null
             if (hasViewer()) return@Runnable   // 宽限期内已经重新连上
-            if (Pref.mode != "relay" && server?.clients?.isEmpty() != false) {
+            val relayMode = Pref.relayEnabled && Pref.mode == "relay"
+            if (!relayMode && server?.clients?.isEmpty() != false) {
                 for (s in streamClients) { try { s.close() } catch (_: Exception) {} }
                 streamClients.clear()
             }

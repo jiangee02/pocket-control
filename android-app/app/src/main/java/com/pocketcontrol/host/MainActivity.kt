@@ -167,15 +167,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (Pref.mode == "relay") rgMode.check(R.id.rbRelay) else rgMode.check(R.id.rbDirect)
-        etRelay.isEnabled = Pref.mode == "relay"
-        rgMode.setOnCheckedChangeListener { _, id ->
-            Pref.mode = if (id == R.id.rbRelay) "relay" else "direct"
+        // 中继功能未启用时整块隐藏「连接方式 / 中继地址」，只保留直连端口，设置页更干净
+        val relayOn = Pref.relayEnabled
+        findViewById<android.view.View>(R.id.lbMode).visibility = if (relayOn) android.view.View.VISIBLE else android.view.View.GONE
+        rgMode.visibility = if (relayOn) android.view.View.VISIBLE else android.view.View.GONE
+        etRelay.visibility = if (relayOn) android.view.View.VISIBLE else android.view.View.GONE
+        if (relayOn) {
+            if (Pref.mode == "relay") rgMode.check(R.id.rbRelay) else rgMode.check(R.id.rbDirect)
             etRelay.isEnabled = Pref.mode == "relay"
-        }
-        etRelay.setText(Pref.relayUrl)
-        etRelay.setOnFocusChangeListener { _, hasFocus ->
-            if (!hasFocus) Pref.relayUrl = etRelay.text.toString().trim()
+            rgMode.setOnCheckedChangeListener { _, id ->
+                Pref.mode = if (id == R.id.rbRelay) "relay" else "direct"
+                etRelay.isEnabled = Pref.mode == "relay"
+            }
+            etRelay.setText(Pref.relayUrl)
+            etRelay.setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus) Pref.relayUrl = etRelay.text.toString().trim()
+            }
         }
         swAutoAcc.isChecked = Pref.autoCloseAcc
         swAutoAcc.setOnCheckedChangeListener { _, c -> Pref.autoCloseAcc = c }
@@ -376,7 +383,7 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        if (Pref.mode == "relay" && Pref.relayUrl.isBlank()) {
+        if (Pref.relayEnabled && Pref.mode == "relay" && Pref.relayUrl.isBlank()) {
             toast("中继模式需要先填写中继服务器地址")
             return
         }

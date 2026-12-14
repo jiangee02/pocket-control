@@ -34,6 +34,8 @@ class ScreenEncoder(
     @Volatile private var paused = false
     // 文件传输期间临时压低码率给传输让路（分辨率不变），传输结束恢复
     @Volatile private var transferMode = false
+    /** 编码器内部异常信息：非空表示需要重建编码器而不是退出线程 */
+    private var codecError: String? = null
 
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
@@ -109,17 +111,33 @@ class ScreenEncoder(
     }
 
     private fun loop() {
+        var failCount = 0
         while (running) {
             val (w, h) = scale(realSize(), preset)
+            val startedAt = System.nanoTime()
             try {
                 startEncoder(w, h)
             } catch (t: Throwable) {
-                onError("编码器启动失败: ${t.message}")
-                return
+                // 启动失败绝不能让整个采集线程退出：线程一退出，主控那边就是永久黑屏，
+                // 只能结束会话重来。按 1s/2s/4s 退避重试 3 次，仍失败才上报放弃。
+                stopEncoder()
+                failCount++
+                if (!running) break
+                if (failCount > 3) {
+                    onError("编码器启动失败: ${t.message}")
+                    return
+                }
+                val waitMs = 1000L shl (failCount - 1)
+                onError("编码器启动失败，${waitMs / 1000} 秒后重试（$failCount/3）：${t.message}")
+                try { Thread.sleep(waitMs) } catch (_: Exception) {}
+                continue
             }
             while (running && !restartReq) {
                 if (paused) {
-                    try { Thread.sleep(60) } catch (_: Exception) {}
+                    // 暂停期间也要把编码器里残留的帧取走丢掉：不取的话恢复输入时
+                    // 队列里全是「暂停前」的旧帧，pts 落后一大截，会被 autoTuneQuality 误判成编码卡顿而降档
+                    drainWhilePaused()
+                    try { Thread.sleep(30) } catch (_: Exception) {}
                     continue
                 }
                 resumeInputIfDue()
@@ -133,7 +151,11 @@ class ScreenEncoder(
                     } catch (_: Exception) {}
                 }
                 val c = codec ?: break
-                val idx = try { c.dequeueOutputBuffer(info, 50_000) } catch (e: Exception) { break }
+                val idx = try { c.dequeueOutputBuffer(info, 50_000) } catch (e: Exception) {
+                    // 编码器内部异常（部分机型在旋转/切分辨率时会抛）也要走重建，不能直接退出线程
+                    codecError = e.message ?: "dequeue 失败"
+                    break
+                }
                 if (idx >= 0) {
                     val buf = c.getOutputBuffer(idx)
                     if (buf != null && info.size > 0) {
@@ -166,8 +188,39 @@ class ScreenEncoder(
                 }
             }
             stopEncoder()
+            // 编码器稳定跑过 3 秒才算「真的能跑」：否则一崩一重建会把失败计数清零，永远退不出去
+            if (System.nanoTime() - startedAt > 3_000_000_000L) failCount = 0
+            // 编码器自己抛异常（旋转/切分辨率/驱动崩）时同样要重建，不能直接结束线程
+            val err = codecError
+            codecError = null
+            if (err != null && running) {
+                failCount++
+                if (failCount > 3) {
+                    onError("编码器异常退出: $err")
+                    return
+                }
+                val waitMs = 300L shl (failCount - 1)
+                onError("编码器异常（$err），${waitMs}ms 后重建（$failCount/3）")
+                try { Thread.sleep(waitMs) } catch (_: Exception) {}
+                restartReq = true
+            }
             if (!restartReq || !running) break
             restartReq = false
+        }
+    }
+
+    /**
+     * 暂停期间把编码器里残留的帧取走丢掉。
+     * 之前暂停时直接 sleep 不取帧，恢复输入后队列里全是暂停前的旧帧，
+     * 计算出的 lag 是「暂停时长」量级，会让上层 autoTuneQuality 误判编码跟不上而降档。
+     */
+    private fun drainWhilePaused() {
+        val c = codec ?: return
+        var guard = 0
+        while (guard++ < 8) {
+            val idx = try { c.dequeueOutputBuffer(info, 0) } catch (_: Exception) { return }
+            if (idx < 0) return
+            try { c.releaseOutputBuffer(idx, false) } catch (_: Exception) {}
         }
     }
 
@@ -254,6 +307,8 @@ class ScreenEncoder(
         }
         if (paused) { try { vd?.setSurface(null) } catch (_: Exception) {} }
         cfgNalu = null
+        // 编码器刚起来时 codec 之前是 null，传输期压码率可能被跳过了：这里按当前状态补下发一次
+        applyBitrate()
         onConfig(w, h)
     }
 
@@ -274,11 +329,17 @@ class ScreenEncoder(
     /** 文件传输开始/结束：不重启编码器，动态把码率压到 4Mbps / 恢复原档。
      *  个别机型不支持运行时改码率时静默忽略（传输仍可用，只是不让路）。 */
     fun setTransferMode(on: Boolean) {
-        if (transferMode == on) return
+        // 不能因为状态相同就直接返回：上一次调用时编码器可能还没起来（codec==null），
+        // 只记下了标志没真正下发，之后再也不会重试 → 传输结束后码率永远停在低档。
         transferMode = on
+        applyBitrate()
+    }
+
+    /** 按当前 preset + 传输状态把码率下发给编码器；编码器不在就跳过（启动时会按 transferMode 初始化）。 */
+    private fun applyBitrate() {
         val c = codec ?: return
         val (bitrate, _) = params(preset)
-        val target = if (on) minOf(bitrate, TRANSFER_BITRATE) else bitrate
+        val target = if (transferMode) minOf(bitrate, TRANSFER_BITRATE) else bitrate
         try {
             c.setParameters(android.os.Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target)
@@ -293,7 +354,12 @@ class ScreenEncoder(
         paused = p
         try {
             if (p) vd?.setSurface(null)
-            else { vd?.setSurface(surface); keyReq = true }
+            else {
+                vd?.setSurface(surface); keyReq = true
+                // 恢复瞬间把 lag 统计清零：暂停期间的积压已经丢掉，不能拿来当「编码跟不上」的证据
+                lagSum = 0; lagN = 0; encodeLagMs = 0
+                resumeAtMs = 0L; lastBacklogFlush = System.nanoTime() / 1_000_000L
+            }
         } catch (_: Exception) {}
     }
 

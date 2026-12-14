@@ -35,6 +35,9 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
 
         override fun onException(e: IOException?) {
             clients.remove(this)
+            // 异常断开（手机切网、Wi-Fi 掉线、主控端强杀）不会走 onClose，
+            // 漏掉 onClientGone 会让会话一直以为还有人在看，编码器永远不停、状态灯也亮着
+            if (authed) svc.onClientGone()
         }
 
         override fun onMessage(frame: WebSocketFrame) {

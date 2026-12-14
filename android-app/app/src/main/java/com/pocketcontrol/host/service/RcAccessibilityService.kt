@@ -33,6 +33,19 @@ class RcAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: RcAccessibilityService? = null
             private set
+
+        /** 待处理触控指令上限：超出后丢弃最旧的 move（保留 down/up，手感优先） */
+        private const val MAX_TOUCH_QUEUE = 24
+
+        /**
+         * 每段续笔的时长（ms）。无障碍 dispatchGesture 只接受「有时长的笔画」，
+         * 且必须等上一段 onCompleted 才能续写，所以这个值直接等于触控的采样周期：
+         * 之前固定 16ms（≈60Hz），长按拖动时手指已经在屏幕走了，画面还停在上一段，
+         * 手感是「拖不动/跟不上」。压到 10ms 明显更跟手；
+         * 低端机上过短会被系统拒绝派发，此时自动回退到 16ms（见 [dispatchTouch]）。
+         */
+        @Volatile
+        var touchIntervalMs = 10
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -309,6 +322,16 @@ class RcAccessibilityService : AccessibilityService() {
                 touchQueue.removeLast()
             }
             touchQueue.addLast(command)
+            // 队列上限：链路抖动时旧 move 已经没有意义（画面早就过去了），
+            // 无上限会让「手指抬起」排在一堆过期坐标后面，表现为松手后画面还在滑
+            while (touchQueue.size > MAX_TOUCH_QUEUE) {
+                val it = touchQueue.iterator()
+                var dropped = false
+                while (it.hasNext()) {
+                    if (it.next().action == "move") { it.remove(); dropped = true; break }
+                }
+                if (!dropped) break
+            }
             drainTouches()
         }
     }
@@ -381,6 +404,7 @@ class RcAccessibilityService : AccessibilityService() {
         val gb = GestureDescription.Builder()
         val nextStrokes = LinkedHashMap<Int, GestureDescription.StrokeDescription>()
         val nextSent = HashMap<Int, PointF>()
+        val dur = touchIntervalMs.coerceIn(4, 32).toLong()
         for ((p, last) in strokes) {
             val s = sent.getValue(p)
             val t = target.getValue(p)
@@ -388,7 +412,7 @@ class RcAccessibilityService : AccessibilityService() {
                 moveTo(s.x, s.y)
                 if (s.x != t.x || s.y != t.y) lineTo(t.x, t.y)
             }
-            val next = last.continueStroke(path, 0, 16, p !in finishing)
+            val next = last.continueStroke(path, 0, dur, p !in finishing)
             nextStrokes[p] = next
             nextSent[p] = t
             gb.addStroke(next)
@@ -398,7 +422,7 @@ class RcAccessibilityService : AccessibilityService() {
             // 首采样点只能包含旧触点，否则系统无法匹配续笔；新增手指晚 1ms 按下。
             val start = if (strokes.isEmpty()) 0L else 1L
             val path = Path().apply { moveTo(t.x, t.y) }
-            val next = GestureDescription.StrokeDescription(path, start, 16 - start, true)
+            val next = GestureDescription.StrokeDescription(path, start, dur - start, true)
             nextStrokes[newP] = next
             nextSent[newP] = t
             gb.addStroke(next)
@@ -411,6 +435,14 @@ class RcAccessibilityService : AccessibilityService() {
             // 未提交不等于已取消：保留有效续笔，供松手或断线清理时收尾。
             genCounter++
             touchBusy = false
+            // 连续被拒多半是间隔压得太短（低端机 dispatchGesture 有节流），
+            // 回退到 16ms 后立刻重发一次当前这一段，而不是丢掉队列让用户重新按一遍。
+            // touchIntervalMs 已是 16 时再失败才会真正放弃（见下面的清理分支），不会无限递归。
+            if (touchIntervalMs < 16) {
+                touchIntervalMs = 16
+                dispatchTouch(newP)
+                return
+            }
             touchQueue.clear()
             finishing.clear()
             target.clear()

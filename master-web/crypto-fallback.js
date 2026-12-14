@@ -108,6 +108,52 @@
     return out;
   }
 
+  /**
+   * 异步版 PBKDF2：每 8000 轮让出一次主线程。
+   * http 直连（非安全上下文）没有 WebCrypto，只能纯 JS 跑 20 万轮，
+   * 同步执行在手机上要 2~5 秒，期间整个页面冻住——连「正在连接」的进度都刷不出来。
+   * 计算过程与 pbkdf2Sha256 完全一致（同样的 HMAC 链与异或累积），只是分片执行。
+   * onProgress(0~1) 可选，用于给用户一个进度反馈。
+   */
+  function pbkdf2Sha256Async(passwordStr, salt, iterations, dkLen, onProgress) {
+    var CHUNK = 8000;
+    var pw = new TextEncoder().encode(passwordStr);
+    var out = new Uint8Array(dkLen);
+    var blocks = Math.ceil(dkLen / 32);
+    var saltBuf = new Uint8Array(salt.length + 4);
+    saltBuf.set(salt);
+    var b = 1, t = null, u = null, it = 1;
+    function startBlock() {
+      saltBuf[salt.length] = (b >>> 24) & 0xff;
+      saltBuf[salt.length + 1] = (b >>> 16) & 0xff;
+      saltBuf[salt.length + 2] = (b >>> 8) & 0xff;
+      saltBuf[salt.length + 3] = b & 0xff;
+      u = hmacSha256(pw, saltBuf);
+      t = new Uint8Array(u);
+      it = 1;
+    }
+    return new Promise(function (resolve, reject) {
+      function step() {
+        try {
+          if (b > blocks) { resolve(out); return; }
+          if (t === null) startBlock();
+          var end = Math.min(iterations, it + CHUNK);
+          for (; it < end; it++) {
+            u = hmacSha256(pw, u);
+            for (var x = 0; x < 32; x++) t[x] ^= u[x];
+          }
+          if (it >= iterations) {
+            out.set(t.subarray(0, Math.min(32, dkLen - (b - 1) * 32)), (b - 1) * 32);
+            b++; t = null;
+          }
+          if (onProgress) onProgress(Math.min(1, (b - 1 + it / iterations) / blocks));
+        } catch (e) { reject(e); return; }
+        setTimeout(step, 0);
+      }
+      step();
+    });
+  }
+
   /* ================= AES-256（32 位 T 表，只做加密方向，GCM 够用） ================= */
   var SBOX = (function () {
     var alog = new Uint8Array(256), log = new Uint8Array(256);
@@ -345,6 +391,7 @@
   var PureCrypto = {
     sha256: sha256,
     pbkdf2Sha256: pbkdf2Sha256,
+    pbkdf2Sha256Async: pbkdf2Sha256Async,
     /** keyBytes: Uint8Array(32)；返回 {seal(iv,pt), open(iv,ct||tag)} */
     context: function (keyBytes) { return new GcmCtx(keyBytes); },
     // —— 测试钩子 ——

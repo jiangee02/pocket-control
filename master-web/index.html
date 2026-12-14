@@ -620,6 +620,11 @@ const MAX_RECONNECT = 5;   // 从未连上过时的尝试次数；建立过会�
 const RETRY_DELAYS = [400, 2000, 3000, 5000, 8000, 10000];   // 有会话历史：间隔逐次拉长，封顶 10 秒
 let reconnectWhenVisible = false;   // 断线时页面在后台：不空转，回前台立即重连
 let isRelay = false, roomId = '';
+/* 中继功能总开关（与 Android 端 Pref.RELAY_FEATURE 对应）。
+   当前版本不使用中继：置 false 时忽略 URL 里的 #room=，强制走直连。
+   中继相关代码（connect 的 wss /client 分支、canHttp 判断、relay-server）全部保留，
+   以后要恢复只需把这里和 Pref.RELAY_FEATURE 一起改回 true。 */
+const RELAY_ENABLED = false;
 let bytesAcc = 0, lastBytesT = performance.now();
 let rawMsg = 0, decFail = 0, videoBytesTotal = 0;
 let streamRaw = 0, streamAbort = null, streamGen = 0;
@@ -636,7 +641,21 @@ let painted = false;          // 是否已真正上屏（rVFC 回调）；play()
 let paintGen = 0, firstFrameAt = 0;
 let lastFrameAt = 0, lastDecoded = 0, lastDecodedAt = 0, recoverAt = 0;   // 画面卡死自动恢复
 let composing = false;
-let dlParts = [], dlId = -1, dlName = '';
+let dlParts = [], dlId = -1, dlName = '', dlActive = false;
+/* 下载接收缓冲：收到的分片先进 dlAcc，攒够 1MB 合成一个 Blob 放进 dlParts 并清空。
+   Blob 由浏览器管理（大文件会被落到磁盘），JS 堆里只留一个 1MB 的临时窗口，
+   否则 1GB 文件会直接在手机上 OOM。 */
+let dlAcc = [], dlAccBytes = 0;
+const DL_FLUSH = 1 << 20;
+function pushDlChunk(u8){
+  dlAcc.push(u8); dlAccBytes += u8.length;
+  if(dlAccBytes >= DL_FLUSH) flushDlAcc();
+}
+function flushDlAcc(){
+  if(!dlAcc.length) return;
+  dlParts.push(new Blob(dlAcc));
+  dlAcc = []; dlAccBytes = 0;
+}
 let taskSeq = 0;               // 任务卡片 id 序列
 const tasks = new Map();       // id -> 任务 {kind, state, key, pause?, resume?, cancel?}；state: queued/active/paused/done/failed/cancelled
 let fsMulti = false;           // 文件管理多选模式
@@ -649,7 +668,8 @@ const upQueue = [];         // 待发送文件：被控端只维护一份接收�
 const pendingEnds = new Set();   // 已发 file-up-end、还没收到回执的 id（重连后补发）
 let upBusy = false, upSeq = 0;
 const pts = new Map();      // pointerId -> last {x,y}
-let lastMoveSent = 0, wheelAcc = 0, wheelTimer = null;
+let lastMoveAt = new Map();  // pointerId -> 上次发送 move 的时间（每根手指独立节流）
+let wheelAcc = 0, wheelTimer = null;
 let pingTimer = null, statTimer = null;
 let editRects = [];        // 被控端当前屏幕上输入框的位置（归一化 0..1），点中输入框才弹本机键盘
 let editQTimer = null, kbHideTimer = null;
@@ -705,6 +725,25 @@ document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) kickVid
 window.addEventListener('focus', kickVideoPlay);
 window.addEventListener('pageshow', kickVideoPlay);
 
+/* ================= 屏幕常亮 ================= */
+/* 主控在用手机/平板的浏览器操控远端时，屏幕自动熄灭会直接中断操作（手指一抬就黑屏，
+   再点亮已经掉线了）。有 Screen Wake Lock API 的浏览器（Chrome/Edge 84+、Android Chrome）
+   在会话期间保持常亮；页面切后台时浏览器会自动释放，回到前台必须重新申请。
+   不支持的浏览器静默跳过——没有这条也只是回到原来的行为。 */
+let wakeLock = null;
+async function keepScreenAwake(){
+  if(!('wakeLock' in navigator) || wakeLock || document.hidden || !authed) return;
+  try{
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', ()=>{ wakeLock = null; });
+  }catch(_){ wakeLock = null; }
+}
+function releaseScreenAwake(){
+  try{ wakeLock && wakeLock.release(); }catch(_){}
+  wakeLock = null;
+}
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) keepScreenAwake(); });
+
 /* ================= 端到端加密（与被控端 Crypt.kt 对齐） ================= */
 /* http 非安全上下文无 WebCrypto，自动回退纯 JS 实现（格式完全一致，加密始终开启） */
 const HAS_SUBTLE = !!(window.crypto && window.crypto.subtle);
@@ -715,7 +754,7 @@ function bytesToB64(u8){ let s=''; for(let i=0;i<u8.length;i+=0x8000){ s+=String
 function sameBytes(a,b){ if(!a||!b||a.length!==b.length) return false; for(let i=0;i<a.length;i++) if(a[i]!==b[i]) return false; return true; }
 function b64ToBytes(s){ const bin=atob(s); const u8=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) u8[i]=bin.charCodeAt(i); return u8; }
 
-async function deriveKey(saltB64){
+async function deriveKey(saltB64, onProgress){
   const salt = b64ToBytes(saltB64);
   if (HAS_SUBTLE) {
     const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(curPin), 'PBKDF2', false, ['deriveKey']);
@@ -723,7 +762,8 @@ async function deriveKey(saltB64){
       { name:'PBKDF2', salt, iterations:200000, hash:'SHA-256' },
       base, { name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']);
   }
-  const bytes = PureCrypto.pbkdf2Sha256(curPin, salt, 200000, 32);
+  // 纯 JS 回退：20 万轮必须分片跑，否则手机主线程冻结数秒，连接页会像卡死
+  const bytes = await PureCrypto.pbkdf2Sha256Async(curPin, salt, 200000, 32, onProgress);
   return { js: true, ctx: PureCrypto.context(bytes) };
 }
 async function encBytes(pt){ // → iv||body
@@ -827,9 +867,20 @@ function setScreenOff(off){
   if(screenOff) hideTapHint();   // 息屏提示优先，不叠加两条
 }
 let overlayHideTimer = null;
+/* 连接卡文案：以前直接 innerHTML 写入，被控端下发的会话结束原因（m.reason）会被当 HTML 解析，
+   一个带标签的 reason 就能在连接页注入元素。这里改成按 <br> 切段后逐段写文本节点，
+   既保留换行效果，又不会解析任何标签。 */
+function setOverlayText(text){
+  const box = $('ovText');
+  box.textContent = '';
+  String(text == null ? '' : text).split(/<br\s*\/?>/i).forEach((line, i)=>{
+    if(i) box.appendChild(document.createElement('br'));
+    box.appendChild(document.createTextNode(line));
+  });
+}
 function overlay(title, text, showPin){
   clearTimeout(overlayHideTimer);
-  $('ovTitle').textContent = title; $('ovText').innerHTML = text;
+  $('ovTitle').textContent = title; setOverlayText(text);
   $('overlay').classList.remove('hide');
   $('overlay').style.display = 'flex'; $('pinRow').style.display = showPin?'flex':'none';
   $('dot').className=''; resetLinkUi();
@@ -911,6 +962,8 @@ function connect(auto){
   key = null;
   sendQ = Promise.resolve();
   inQ = Promise.resolve();
+  // 旧的下行流必须先关掉：旧流不关，新流又开，两路 H.264 交织进同一个 jmuxer → 花屏/卡死
+  closeStream();
   // 旧连接的 onclose 必须断开回调，否则它会把刚发起的新连接又判定为断线
   const old = ws;
   ws = null;
@@ -935,6 +988,7 @@ function onWsClose(ev){
   const wasAuthed = authed, ended = endNotified || userEnded;
   connected = authed = false;
   document.body.classList.add('offline');
+  releaseScreenAwake();   // 断线就放掉常亮锁，别让主控端屏幕一直亮着白耗电；重连成功后 hello 会重新申请
   $('dot').className = 'err';
   $('loading').style.display = 'none';
   closeStream();
@@ -1004,6 +1058,7 @@ function processMsg(m){
       // 记住本次成功的 PIN：下次从相同地址打开（含被扫码器丢掉 #片段的链接）自动填好并连接
       try{ if(/^\d{6}$/.test(curPin)) localStorage.setItem('pcPin:'+location.host, curPin); }catch(_){}
       hideOverlay(); ensureJmuxer(); firstFrameSeen = false;
+      keepScreenAwake();   // 会话期间保持主控端屏幕常亮（不支持的浏览器自动跳过）
       kfTries = 0; lastKfReq = performance.now();
       $('loading').textContent = '画面加载中…'; $('loading').style.display='block';
       $('stRes').textContent = m.w ? (m.w+'×'+m.h) : '';
@@ -1011,7 +1066,13 @@ function processMsg(m){
       setPhoneQuality(m.quality || 'orig');
       updateXferUi();
       if(m.enc && m.salt){
-        deriveKey(m.salt).then(k=>{ key = k; $('dot').className='on';
+        // http 直连没有 WebCrypto，密钥要纯 JS 算 20 万轮（手机上 1~4 秒）：
+        // 把进度显示在 loading 上，别让用户以为连上了又卡死
+        const prog = p => { if(!authed) return;
+          $('loading').style.display='block';
+          $('loading').textContent = '正在协商加密… ' + Math.round(p*100) + '%'; };
+        deriveKey(m.salt, prog).then(k=>{ key = k; $('dot').className='on';
+          $('loading').textContent = '画面加载中…';
           toast('已连接' + (m.name ? '：' + m.name : ''));
           send({t:'ready'});
           if (!isRelay) openStream();   // 下行流：视频+文本统一走 HTTP 分帧流（绕开 WS 下行）
@@ -1090,11 +1151,13 @@ function processMsg(m){
     case 'file-progress':{
       const j = upJobs.get(m.id); if(j) setBar(protoCard.get(m.id) ?? m.id, m.done, j.total); break; }
     case 'file-meta': // 被控端→主控端 文件开始
-      dlId = m.id; dlName = m.name || ('file_'+m.id); dlParts = []; break;
+      dlId = m.id; dlName = m.name || ('file_'+m.id); dlParts = []; dlAcc = []; dlAccBytes = 0;
+      dlActive = true; break;
     case 'file-end':
       pendingEnds.delete(m.id);
-      if(m.ok && dlId===m.id && dlParts.length){
+      if(m.ok && dlId===m.id && dlActive){
         try{
+          flushDlAcc();
           const blob = new Blob(dlParts);
           const a = document.createElement('a');
           a.href = URL.createObjectURL(blob); a.download = dlName;
@@ -1117,7 +1180,7 @@ function processMsg(m){
         if(m.ok && m.path) addCardBtn(cid,'打开文件保存位置',()=>{ if(!authed){ toast('请先连接'); return; } send({t:'open-fs-dir', path:'/sdcard/'+m.path}); toast('已请求打开文件夹'); });
         if(m.ok) toast('已保存到被控端：' + (m.path || m.name || ''));
       }
-      dlParts=[]; dlId=-1; break;
+      dlParts=[]; dlAcc=[]; dlAccBytes=0; dlId=-1; dlActive=false; break;
     case 'clip':
       if(!m.s){
         if(m.auto || m.peek) break;
@@ -1140,6 +1203,7 @@ function processMsg(m){
     case 'toast': toast(m.s||''); break;
     case 'bye':
       connected = false; $('dot').className='err'; $('loading').style.display='none';
+      releaseScreenAwake();
       document.body.classList.add('offline');
       endNotified = true; userEnded = true;
       clearTimeout(reconnectTimer); reconnectTimer = null;
@@ -1157,13 +1221,16 @@ function routeStream(type, payload){
 }
 async function openStream(){
   const gen = ++streamGen;
+  let reader = null;
   try {
     streamAbort = new AbortController();
     const resp = await fetch('/stream?pin=' + encodeURIComponent(curPin), { signal: streamAbort.signal, cache: 'no-store' });
     if (resp.ok && resp.body) {
-      const reader = resp.body.getReader();
+      reader = resp.body.getReader();
       let buf = new Uint8Array(0);
       while (true) {
+        // 切画质/重连/关流都会 ++streamGen：旧流必须立刻退出，否则两路码流同时喂解码器
+        if (gen !== streamGen) { try{ await reader.cancel(); }catch(e){} return; }
         const r = await reader.read();
         if (r.done) break;
         if (buf.length === 0) buf = r.value;
@@ -1176,9 +1243,11 @@ async function openStream(){
           buf = buf.subarray(5 + len);
           routeStream(type, payload);
         }
+        if (gen !== streamGen) { try{ await reader.cancel(); }catch(e){} return; }
       }
     }
   } catch(e) {}
+  finally { if (gen !== streamGen) { try{ reader && reader.cancel(); }catch(e){} } }
   // 下行流结束（网络抖动/主机端清理）必须立刻重开：不重开的话看门狗 15 秒后
   // 会把整条连接判死 → 断开重连 → 再断，形成周期性掉线。WS 本身没断，只补流即可
   if(gen === streamGen && authed && connected && !isRelay && !userEnded && !endNotified){
@@ -1242,7 +1311,7 @@ function handleBin(u8){
     lastPts = null;
     try{ jm.feed({video: cfg}); }catch(e){}
   }
-  else if(type === 0x02 && dlId >= 0){ dlParts.push(u8.subarray(1)); }
+  else if(type === 0x02 && dlId >= 0){ pushDlChunk(u8.subarray(1)); }
 }
 function startTimers(){
   pingTimer = setInterval(()=> send({t:'ping', ts:performance.now()}), 2000);
@@ -1293,36 +1362,60 @@ function startTimers(){
 }
 
 /* ================= pointer → touch ================= */
+/* 返回归一化坐标；画面按 contain 显示，四周黑边不属于手机屏幕，
+   点在黑边上不能夹到 0/1 再发出去 —— 夹紧后正好落在状态栏/导航栏手势区，
+   会出现「点黑边结果手机返回了」的误触。inside=false 时调用方直接丢弃该事件。 */
 function norm(e){
   const r = video.getBoundingClientRect();
   const vw = video.videoWidth || 9, vh = video.videoHeight || 16;
   const s = Math.min(r.width/vw, r.height/vh);
   const dw = vw*s, dh = vh*s, ox = (r.width-dw)/2, oy = (r.height-dh)/2;
+  const nx = (e.clientX-r.left-ox)/dw, ny = (e.clientY-r.top-oy)/dh;
+  // 4px 容差：手指压在画面边缘时坐标常常差一点点，太严会漏点
+  const tol = Math.max(0.004, 4/Math.max(1, dw)), tolY = Math.max(0.004, 4/Math.max(1, dh));
+  const inside = nx >= -tol && nx <= 1+tol && ny >= -tolY && ny <= 1+tolY;
   const clamp = v => Math.max(0, Math.min(1, v));
-  return { x: clamp((e.clientX-r.left-ox)/dw), y: clamp((e.clientY-r.top-oy)/dh) };
+  return { x: clamp(nx), y: clamp(ny), inside };
 }
 let tapAt = 0, tapX = 0, tapY = 0, tapMoved = false;
 touch.addEventListener('pointerdown', e => {
   if(!authed) return;
+  // 桌面端右键 = 系统返回、中键 = 桌面（scrcpy / ws-scrcpy 的通行做法）：
+  // 比把鼠标移到顶部工具栏再点按钮快一个数量级，也是桌面用户的第一直觉
+  if(e.pointerType === 'mouse' && e.button === 2){
+    e.preventDefault(); send({t:'key', k:'back'}); return;
+  }
+  if(e.pointerType === 'mouse' && e.button === 1){
+    e.preventDefault(); send({t:'key', k:'home'}); return;
+  }
+  // 左键以外的其他键（侧键等）不做映射：没有通用语义，也容易被触控板误触
+  if(e.pointerType === 'mouse' && e.button !== 0) return;
+  const p0 = norm(e);
+  if(!p0.inside) return;      // 黑边：不抢事件、不发 touch，也不进入拖拽状态
   e.preventDefault();
-  const p = norm(e); pts.set(e.pointerId, p);
+  pts.set(e.pointerId, p0);
   if(e.pointerType === 'touch'){ tapAt = performance.now(); tapX = e.clientX; tapY = e.clientY; tapMoved = false; }
   try{ touch.setPointerCapture(e.pointerId); }catch(_){}
-  send({t:'touch', a:'down', p:e.pointerId & 255, x:p.x, y:p.y});
+  send({t:'touch', a:'down', p:e.pointerId & 255, x:p0.x, y:p0.y});
 });
 touch.addEventListener('pointermove', e => {
   if(!authed || !pts.has(e.pointerId)) return;
-  e.preventDefault();
   const now = performance.now();
   if(e.pointerType === 'touch' && Math.hypot(e.clientX-tapX, e.clientY-tapY) > 10) tapMoved = true;
-  if(now - lastMoveSent < 16) return;
-  lastMoveSent = now;
-  const p = norm(e); pts.set(e.pointerId, p);
+  // 节流按「每根手指」分别计时：以前共用一个全局时间戳，双指缩放/双指拖拽时两根手指
+  // 互相抢这 8ms 配额，其中一根的轨迹会被抽稀成折线。
+  // 间隔按设备类型区分：触摸屏本身只有 ~60Hz 采样，压到 8ms 只是把同样的坐标多发一遍，
+  // 还会在被控端无障碍队列里堆积（队列满了只能丢帧，反而更抖）；鼠标/触控板更细，8ms 更跟手。
+  if(now - (lastMoveAt.get(e.pointerId) || 0) < (e.pointerType === 'mouse' ? 8 : 12)) return;
+  const p = norm(e);
+  // 手指划出画面后继续发夹紧坐标：滑动到边缘停住是正常操作，不能中断手势
+  lastMoveAt.set(e.pointerId, now);
+  pts.set(e.pointerId, p);
   send({t:'touch', a:'move', p:e.pointerId & 255, x:p.x, y:p.y});
 });
 function up(e){
   if(!authed || !pts.has(e.pointerId)) return;
-  const p = norm(e); pts.delete(e.pointerId);
+  const p = norm(e); pts.delete(e.pointerId); lastMoveAt.delete(e.pointerId);
   send({t:'touch', a:'up', p:e.pointerId & 255, x:p.x, y:p.y});
   // 只有点击落在远端输入框上才唤起本机输入法（需要打字时也可点底部「输入」）；
   // 位置表没命中也不要紧：被控端系统输入法弹出后会发 ime 消息，主控再跟上
@@ -1341,6 +1434,21 @@ function requestEditRects(){
   clearTimeout(editQTimer);
   editQTimer = setTimeout(()=>{ if(authed) send({t:'editq'}); }, 400);
 }
+/* 窗口失焦 / 切后台时补发 up，把还按着的手指松开。
+   浏览器在窗口被切走时不会补发 pointerup（Alt+Tab、锁屏、切标签页都会这样），
+   被控端就一直停在「手指按着」的状态：画面卡在拖拽中途、点什么都不响应，只能重连。
+   这里按最后已知坐标补发 up，代价只是多一帧消息。 */
+function releaseAllPointers(){
+  if(!pts.size){ lastMoveAt.clear(); return; }
+  for(const [id, p] of pts){
+    try{ touch.releasePointerCapture(id); }catch(_){}
+    send({t:'touch', a:'up', p:id & 255, x:p.x, y:p.y});
+  }
+  pts.clear(); lastMoveAt.clear();
+}
+window.addEventListener('blur', releaseAllPointers);
+// 关标签页/刷新走 pagehide：beforeunload 在移动端常被忽略，pagehide 更可靠
+window.addEventListener('pagehide', releaseAllPointers);
 touch.addEventListener('pointerup', up);
 touch.addEventListener('pointercancel', up);
 touch.addEventListener('contextmenu', e=>e.preventDefault());
@@ -1376,8 +1484,36 @@ kb.addEventListener('keydown', e => {
 window.addEventListener('keydown', e => {
   const ae = document.activeElement;
   const inForm = ae && (ae.tagName==='INPUT' || ae.tagName==='TEXTAREA' || ae.tagName==='SELECT');
-  if(connected && ae !== kb && !inForm &&
-     !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length>0){ focusKb(); }
+  if(!connected || ae === kb || inForm) return;
+  /* Esc 先关面板、再当返回键：主控自己打开的文件/任务面板属于本页 UI，
+     按 Esc 时用户想关的是面板，不该把手机上正在看的页面退掉。 */
+  if(e.key === 'Escape' && document.body.classList.contains('panel')){
+    e.preventDefault();
+    $('taskPanel').classList.remove('open'); $('filePanel').classList.remove('open');
+    syncPanelLayout(); return;
+  }
+  /* 桌面端没有实体返回键，按 Android 的直觉补几个组合键（scrcpy 也是同一套思路）：
+     Esc / Alt+← 返回，Alt+→ 最近任务，Alt+↑ 主页，Alt+↓ 锁屏。
+     这些键以前会被下面那句「任意字符键 → 聚焦隐藏输入框」吞掉，第一次按只生效聚焦。 */
+  if(e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')){
+    e.preventDefault(); send({t:'key', k:'back'}); return;
+  }
+  if(e.altKey && e.key === 'ArrowRight'){ e.preventDefault(); send({t:'key', k:'recents'}); return; }
+  if(e.altKey && e.key === 'ArrowUp'){ e.preventDefault(); send({t:'key', k:'home'}); return; }
+  if(e.altKey && e.key === 'ArrowDown'){ e.preventDefault(); send({t:'key', k:'lock'}); return; }
+  // PageUp / PageDown = 被控端音量±：桌面上想调手机音量不必去摸手机，
+  // 也不用先点开面板；这两个键在远程画面里本来没有用途，不存在抢键问题
+  if(e.key === 'PageUp'){ e.preventDefault(); send({t:'key', k:'volup'}); return; }
+  if(e.key === 'PageDown'){ e.preventDefault(); send({t:'key', k:'voldown'}); return; }
+  // 只对「真正能产生字符」的键聚焦：修饰键（Shift/Ctrl/Alt/Meta/CapsLock）不该抢焦点
+  if(!e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.key.length === 1){
+    // 以前这里只调 focusKb()，触发聚焦的那个字符会被浏览器吞掉：用户打的第一个字
+    // 永远丢，得再打一遍才上屏。现在聚焦后立刻把这个字符补发出去。
+    e.preventDefault();
+    focusKb();
+    kb.value = e.key;
+    flushKb();
+  }
 });
 
 /* ================= keys bar ================= */
@@ -1406,6 +1542,50 @@ $('folderInput').onchange = e => {
 ['dragover','dragenter'].forEach(t => $('drop').addEventListener(t, e=>{ e.preventDefault(); $('drop').classList.add('over'); }));
 ['dragleave','drop'].forEach(t => $('drop').addEventListener(t, e=>{ e.preventDefault(); $('drop').classList.remove('over'); }));
 $('drop').addEventListener('drop', e => [...e.dataTransfer.files].forEach(f=>upload(f,'')));
+
+/* ---- 全页拖放：桌面端把文件拖到页面任意位置即可发送 ----
+   以前必须先点「文件」打开面板、再精确对准那个虚线框；实际操作中用户的第一直觉是
+   直接把文件拖到画面上（scrcpy 的 GUI 前端也是这么做的）。这里补一条全页兜底路径，
+   拖到 #drop 上仍走上面原有的高亮逻辑，这里跳过以免重复上传。 */
+let dragDepth = 0, dragMask = null;
+function hasFiles(dt){
+  if(!dt || !dt.types) return false;
+  for(let i = 0; i < dt.types.length; i++) if(dt.types[i] === 'Files') return true;
+  return false;
+}
+function showDragMask(on){
+  if(on){
+    if(dragMask) return;
+    dragMask = document.createElement('div');
+    // 字体/颜色都从 body 继承，这里只写布局与遮罩外观
+    dragMask.style.cssText = 'position:fixed;inset:0;z-index:70;display:grid;place-items:center;' +
+      'background:#1657fd1a;border:2px dashed #1657fd;pointer-events:none;' +
+      'font-size:15px;font-weight:600;line-height:1.6;color:#0b3fc7;text-align:center;padding:20px;';
+    dragMask.textContent = '松开即可发送到手机';
+    document.body.appendChild(dragMask);
+  } else if(dragMask){
+    dragMask.remove(); dragMask = null;
+  }
+}
+document.addEventListener('dragenter', e => {
+  if(!authed || !hasFiles(e.dataTransfer)) return;
+  dragDepth++; showDragMask(true);
+});
+document.addEventListener('dragover', e => {
+  // 不阻止默认行为浏览器就不允许 drop，文件会直接在新标签页里打开（未连接时也一样）
+  if(hasFiles(e.dataTransfer)) e.preventDefault();
+});
+document.addEventListener('dragleave', () => { if(dragDepth > 0 && --dragDepth === 0) showDragMask(false); });
+document.addEventListener('drop', e => {
+  dragDepth = 0; showDragMask(false);
+  if(!e.dataTransfer) return;
+  if(hasFiles(e.dataTransfer)) e.preventDefault();   // 无论如何都别让浏览器把文件当页面打开
+  if(!authed) { toast('请先连接被控端'); return; }
+  if($('drop').contains(e.target)) return;   // #drop 自己的监听已处理
+  const files = [...e.dataTransfer.files];
+  if(!files.length) return;
+  files.forEach(f => upload(f, ''));
+});
 
 /* ---- 被控端文件管理：主控侧浏览被控端存储（借鉴小米妙享），点文件夹进入、点文件下载 ---- */
 let fsCur='', fsParent='';
@@ -1665,9 +1845,16 @@ async function uploadHttpSingle(item){
   const CH = encMode ? 256*1024 : plainChunkSize(file.size);
   if(!item.blob){
     if(st) st.textContent = encMode ? '准备加密…' : '准备发送…';
-    const parts = [];
+    // 滚动窗口：每攒 8 帧（2MB）就合成一个 Blob 并清空临时数组。
+    // 之前把全部分片都留在 parts 里再 new Blob(parts)，大文件会在 JS 堆里
+    // 同时存在「原始切片 + 密文数组 + Blob 副本」三份，手机上必 OOM。
+    const parts = [], blobs = [];
+    const flush = ()=>{ if(parts.length){ blobs.push(new Blob(parts)); parts.length = 0; } };
     if(!encMode){
-      for(let off=0; off<file.size; off+=CH) pushPlainFrame(parts, file, off, Math.min(off+CH, file.size));
+      for(let off=0; off<file.size; off+=CH){
+        pushPlainFrame(parts, file, off, Math.min(off+CH, file.size));
+        if(parts.length >= 16) flush();
+      }
     } else {
       try{
         for(let off=0; off<file.size; off+=CH){
@@ -1677,11 +1864,13 @@ async function uploadHttpSingle(item){
           const frame = new Uint8Array(4 + body.length);
           frame[0]=(body.length>>>24)&0xff; frame[1]=(body.length>>>16)&0xff; frame[2]=(body.length>>>8)&0xff; frame[3]=body.length&0xff;
           frame.set(body, 4); parts.push(frame);
+          if(parts.length >= 8) flush();
           if((off/CH)%16===0){ if(st) st.textContent='准备中 '+Math.min(99,Math.round(off/Math.max(1,file.size)*100))+'%'; await new Promise(r=>setTimeout(r,0)); }
         }
       }catch(e){ if(st){ st.textContent='读取文件失败：'+e.message; st.style.color='#C9404F'; } setTaskState(id,'failed'); finishCard(id); return; }
     }
-    item.blob = new Blob(parts, {type:'application/octet-stream'});
+    flush();
+    item.blob = new Blob(blobs, {type:'application/octet-stream'});
   }
   if(t && t.cancelled) return;
   if(t && t.wantPause){ setTaskState(id,'paused'); if(st) st.textContent='已暂停，点「继续」重新发送'; return; }
@@ -1755,13 +1944,19 @@ async function uploadHttpParts(item){
   } else {
     item.parts = null;
     for(let i=0;i<segs.length;i++){
-      const seg = segs[i], parts = [];
+      const seg = segs[i];
+      // 滚动窗口：每攒 4 帧（1MB）就合成一个 Blob 并清空临时数组。
+      // 之前把所有分片密文一次性 push 进 parts 再 new Blob(parts)，
+      // 1GB 文件会在 JS 堆里堆 1GB 密文 + 1GB Blob 副本，手机直接 OOM。
+      const parts = []; const blobs = [];
+      const flush = ()=>{ if(parts.length){ blobs.push(new Blob(parts)); parts.length = 0; } };
       if(!encMode){
         // 明文：只拼帧头和文件切片引用，交给浏览器边读边发
         for(let j=0;j<seg.chunks;j++){
           if(t && t.cancelled) return;
           const off = seg.off + j*CH;
           pushPlainFrame(parts, file, off, Math.min(off+CH, file.size));
+          if(parts.length >= 8) flush();
         }
       } else {
         for(let j=0;j<seg.chunks;j++){
@@ -1773,10 +1968,12 @@ async function uploadHttpParts(item){
           const frame = new Uint8Array(4 + body.length);
           frame[0]=(body.length>>>24)&0xff; frame[1]=(body.length>>>16)&0xff; frame[2]=(body.length>>>8)&0xff; frame[3]=body.length&0xff;
           frame.set(body, 4); parts.push(frame);
+          if(parts.length >= 4) flush();
           if(j%16===0) await new Promise(r=>setTimeout(r,0));
         }
       }
-      seg.blob = new Blob(parts, {type:'application/octet-stream'});
+      flush();
+      seg.blob = new Blob(blobs, {type:'application/octet-stream'});
     }
     item.parts = segs.map(s=>({off:s.off, blob:s.blob}));
     item.partsEnc = encMode;
@@ -1909,7 +2106,9 @@ async function httpDownload(path, name, knownSize){
           if(buf.length < 4+len) break;
           const plain = encMode ? await decBytes(buf.subarray(4, 4+len)) : buf.slice(4, 4+len);
           buf = buf.subarray(4+len);
-          seg.parts.push(plain); seg.got += plain.length;
+          // 立刻转成 Blob：Blob 由浏览器管理，大文件会被落到磁盘而不是堆在 JS 堆里。
+          // 之前直接 push Uint8Array，1GB 文件就是 1GB 堆内存，手机上必 OOM。
+          seg.parts.push(new Blob([plain])); seg.got += plain.length;
           if(plain.length === CH) seg.full++;   // 完整块计数=续传跳块数（末块不满不计）
         }
         upd();
@@ -2027,6 +2226,18 @@ $('clipOut').addEventListener('paste', e=>{
   if(!authed) return;
   const s=((e.clipboardData||window.clipboardData).getData('text')||'').trim();
   if(s){ rememberPcClip(s); send({t:'clip-set', s}); toast('已同步到手机剪贴板'); }
+});
+/* 全页 Ctrl+V：焦点不在任何输入框时，把剪贴板内容直接送进手机剪贴板。
+   桌面用户的第一直觉就是「复制 → 切到画面 → Ctrl+V」，不必先点开文件面板找那个输入框。 */
+document.addEventListener('paste', e=>{
+  if(!authed) return;
+  const ae = document.activeElement;
+  if(ae && (ae.tagName==='INPUT' || ae.tagName==='TEXTAREA')) return;   // 表单自己处理
+  const s=((e.clipboardData||window.clipboardData).getData('text')||'').trim();
+  if(!s) return;
+  e.preventDefault();
+  rememberPcClip(s); send({t:'clip-set', s});
+  toast('已同步到手机剪贴板（'+s.length+' 字）');
 });
 /* ===== 被控端剪贴板记录：最近 20 条，点选即复制到主控端 ===== */
 const CLIP_HIST_MAX = 20;
@@ -2207,6 +2418,16 @@ if(isTouch){
 }
 $('connBtn').onclick = ()=> connect(false);
 $('pinInput').addEventListener('keydown', e=>{ if(e.key==='Enter') connect(); });
+/* 输满 6 位自动连接：手机上少点一次「连接」，也是同类工具（scrcpy 前端、向日葵）的通行做法。
+   只在「还没连上、且这次输入是真的新增了一位」时触发，避免删改数字时反复发起握手。 */
+$('pinInput').addEventListener('input', e=>{
+  if(authed) return;
+  // 握手进行中不重复发起：连按数字/粘满 6 位时容易触发两次，第二次会把第一次的连接顶掉
+  if(ws && ws.readyState === 0) return;
+  const v = e.target.value.replace(/\D/g,'').slice(0,6);
+  if(v !== e.target.value) e.target.value = v;
+  if(v.length === 6 && e.inputType && e.inputType.indexOf('delete') !== 0) connect(false);
+});
 function reconnectNow(){
   if(!hadSession || authed || userEnded || endNotified) return;
   if(ws && (ws.readyState === 0 || ws.readyState === 1)) return;   // 正在握手/已连上，交给原有逻辑
@@ -2220,7 +2441,7 @@ window.addEventListener('online', reconnectNow);
 window.addEventListener('focus', reconnectNow);
 /* 主控切回前台：手机浏览器把页面挂到后台会掐断 WS，回来时立即续上，不用刷新 */
 document.addEventListener('visibilitychange', ()=>{
-  if(document.hidden) return;
+  if(document.hidden){ releaseAllPointers(); return; }
   lastRxAt = performance.now();
   if(userEnded || endNotified) return;
   // 切回前台立即恢复：后台期间浏览器挂起解码，6 秒卡死检测会误判并整条重建（很慢）。
@@ -2243,7 +2464,7 @@ document.addEventListener('visibilitychange', ()=>{
     connect(true);
   }
 });
-$('btnEnd').onclick = ()=>{ if(authed){ userEnded = true; send({t:'end'}); closeStream(); toast('已请求被控端结束会话'); } else toast('未连接'); };
+$('btnEnd').onclick = ()=>{ if(authed){ userEnded = true; send({t:'end'}); closeStream(); releaseScreenAwake(); toast('已请求被控端结束会话'); } else toast('未连接'); };
 $('qualitySel').onchange = e => {
   if(!authed) return;
   showSwitching();
@@ -2256,12 +2477,13 @@ $('qualitySel').onchange = e => {
 (function(){
   const q = new URLSearchParams(location.search);
   const h = new URLSearchParams(location.hash.slice(1));
-  const room = h.get('room') || q.get('room') || '';
+  const room = RELAY_ENABLED ? (h.get('room') || q.get('room') || '') : '';
   if(room){ isRelay = true; roomId = room; }
   updateXferUi();
   let pin = h.get('pin') || q.get('pin') || '';
   if(!pin){ try{ pin = localStorage.getItem('pcPin:'+location.host) || ''; }catch(_){} }
   if(/^\d{6}$/.test(pin)){ $('pinInput').value = pin; setTimeout(()=>connect(false), 300); }
+  else if(!isTouch){ setTimeout(()=>{ try{ $('pinInput').focus({preventScroll:true}); }catch(_){} }, 260); }
   if(location.protocol==='file:') $('wsAddr').style.display='inline-block';
 })();
 </script>
