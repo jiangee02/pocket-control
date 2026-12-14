@@ -856,6 +856,9 @@ function resetLinkUi(){
   editRects = [];   // 断开后旧的输入框位置作废
   clearTimeout(kbHideTimer);
   paintGen++; painted = false;   // 让上一条上屏检测链失效
+  // 下载缓冲同样要清：会话中途断开时 dlParts 里可能压着上 MB 的 Blob，
+  // 不释放会一直留到下一次下载，且 dlActive 残留会让新会话的 file-end 走错分支
+  dlParts = []; dlAcc = []; dlAccBytes = 0; dlId = -1; dlActive = false;
   hideTapHint();
   setScreenOff(false);
   unfreeze();

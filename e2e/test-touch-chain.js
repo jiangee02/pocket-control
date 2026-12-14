@@ -13,6 +13,19 @@ function section(start, end) {
 }
 const fields = section("    private val strokes", "    private val am");
 const scroll = section("    fun scroll(dy: Int)", "    fun touch(action:");
+// companion object 里的常量（队列上限、续笔间隔）不在 fields 段内，但 touch() 直接引用，
+// 不补进生成代码会编译不过。从源码取值，避免测试里再写一份常量导致两边漂移。
+function constOf(pattern, name) {
+  const m = source.match(pattern);
+  if (!m) throw new Error(`Constant missing in source: ${name}`);
+  return m[1];
+}
+const maxTouchQueue = constOf(/MAX_TOUCH_QUEUE\s*=\s*(\d+)/, "MAX_TOUCH_QUEUE");
+const touchInterval = constOf(/var touchIntervalMs\s*=\s*(\d+)/, "touchIntervalMs");
+const constants = `    companion object {
+        private const val MAX_TOUCH_QUEUE = ${maxTouchQueue}
+        @Volatile var touchIntervalMs = ${touchInterval}
+    }`;
 const touch = source.slice(source.indexOf("    fun touch(action:"), source.lastIndexOf("}"));
 const lib = process.env.GRADLE_LIB || path.join(root, "tools/gradle-8.9/lib");
 const jars = fs.readdirSync(lib).filter(n => /^(kotlin-|trove4j-|annotations-).*\.jar$/.test(n)).map(n => path.join(lib, n));
@@ -88,6 +101,7 @@ open class FakeService {
     }
 }
 class TouchService : FakeService() {
+${constants}
 ${fields}
 ${scroll}
 ${touch}
