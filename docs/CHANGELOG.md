@@ -8,7 +8,7 @@
 
 本次改动集中在「用起来不顺手」的地方：断线重连花屏、点黑边误触、首连卡死几秒、大文件 OOM、拖动跟不上手指、桌面端没有返回键。同时把中继功能整体收进开关，默认关闭。
 
-涉及 11 个文件，+768 / −89 行。
+涉及 11 个文件，+768 / −89 行；随后一次补充提交（`8f5a170`）再修 2 处，见第七节。
 
 | 文件 | 改动 |
 | --- | --- |
@@ -86,13 +86,18 @@ node tools/check-braces.js <6 个 .kt>                      → 全部 OK
 `master-web/` 与 `relay-server/public/` 两份副本 MD5 一致：
 
 ```text
-index.html          4E475E3F69465DCA19F13DA7486CB18B
+index.html          48EF545A8A4AC44A6C7F83A1AA1496C2
 crypto-fallback.js  6D35EF13746AEED0A590356CF31CF31F
 ```
 
 **未完成**：Kotlin 侧未做编译验证（本机无 Android SDK）。改动涉及 `Pref.kt`、`MainActivity.kt`、`ScreenEncoder.kt`、`HostServer.kt`、`RcAccessibilityService.kt`、`SessionService.kt` 六个文件，需在装好 SDK 的机器上跑一次 `./gradlew :app:assembleDebug` 确认。
 
-### 七、兼容与注意
+### 七、补充修复（`8f5a170`）
+
+1. **断线后残留下载缓冲**：`resetLinkUi()` 只清了画面与输入框状态，没清下载缓冲。会话中途断开时 `dlParts` 里可能压着几 MB 的 `Blob` 一直留到下次下载；更实际的问题是 `dlActive` 残留为 `true`，新会话收到的 `file-end` 会被误判成「当前下载完成」（判断条件是 `m.ok && dlId===m.id && dlActive`），走错分支直接触发一次假保存。现在 `dlParts` / `dlAcc` / `dlAccBytes` / `dlId` / `dlActive` 一并重置，同时 `paintGen++` 让上一条上屏检测链失效。
+2. **触控 e2e 生成代码缺常量**：`e2e/test-touch-chain.js` 从源码切片拼装可编译的 Kotlin 类，切片起点是 `private val strokes`，但 `companion object`（含 `MAX_TOUCH_QUEUE`、`touchIntervalMs`）在它之前，不在切片内，而 `touch()` 段直接引用这两个常量 → 生成的代码必然编译失败。改为从源码正则取值后拼一段 `companion object` 插入，常量只维护一份，不会和被测源码漂移。
+
+### 八、兼容与注意
 
 - 老版本存过 `mode = relay` 的机器，升级后自动回直连，无需手动清数据。
 - 改完 `master-web/` 必须同步复制到 `relay-server/public/`（两份是独立文件，不是软链），否则中继部署的仍是旧页面。
