@@ -301,6 +301,8 @@
     vertical-align:-3px;opacity:.9;
     background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238fa0b5' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'/%3E%3Cpath d='M14 3v5h5'/%3E%3C/svg%3E") center/contain no-repeat;}
   .fsrow.dir .fsname{font-weight:600;color:var(--brand);}
+  .fsrow.dead{opacity:.55;cursor:default;}
+  .fsrow.dead .fsmeta{color:var(--warn);}
   .fsrow.dir .fsname::before{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231657fd' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'/%3E%3C/svg%3E");}
   .fsmeta{color:var(--dim2);font-family:var(--mono);font-size:11px;flex-shrink:0;}
   #fsHint{margin-top:9px;}
@@ -558,9 +560,11 @@
     <section class="fcard">
       <h3 class="ftitle"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="M7 11l5 5 5-5"/><path d="M4 18v2h16v-2"/></svg>从手机下载</h3>
       <div class="fsBar">
+        <button id="fsShare">分享目录</button>
         <button id="fsUp">↑ 上级</button>
         <button id="fsRefresh">刷新</button>
         <button id="fsMultiBtn">多选</button>
+        <button id="fsShareClear" style="display:none">清空</button>
       </div>
       <div id="fsPath">/sdcard</div>
       <div id="fsSelBar">
@@ -638,6 +642,7 @@ const tasks = new Map();       // id -> 任务 {kind, state, key, pause?, resume
 let fsMulti = false;           // 文件管理多选模式
 const fsSel = new Set();       // 多选选中的完整路径
 let fsLast = null;             // 最近一次 fs-list 回应（全选用）
+let shareView = false;         // 正在看「分享目录」（手机分享进来的文件索引）
 const upJobs = new Map();   // id -> {file, total, sent, sentAll}：正在发送/等待回执的文件
 const protoCard = new Map();   // 旧通道协议 id -> 任务卡片 id（回执/进度按此找到卡片）
 const upQueue = [];         // 待发送文件：被控端只维护一份接收状态，多选时逐个发
@@ -1071,7 +1076,12 @@ function processMsg(m){
       const j = upJobs.get(m.id), s = $('st'+(protoCard.get(m.id) ?? m.id));
       if(j && !j.sentAll && s) s.textContent = '被控端已开始接收…';
       break; }
-    case 'fs-list': $('btnDl').style.display='none'; $('fsHint').textContent=''; renderFs(m); break;
+    case 'fs-list': if(shareView) setShareView(false); $('btnDl').style.display='none'; $('fsHint').textContent=''; renderFs(m); break;
+    case 'share-list': renderShare(m); break;
+    case 'share-changed':
+      if((m.n|0)>0) toast('已收到分享文件：'+(m.n|0)+' 个');
+      if(shareView && authed) send({t:'share-list'});
+      break;
     case 'fs-err':
       $('fsHint').textContent = m.s || '无法浏览被控端文件';
       if(m.code==='noaccess'){ $('btnDl').style.display='block'; $('fsList').innerHTML=''; }
@@ -1379,7 +1389,7 @@ document.querySelectorAll('#keys button[data-k]').forEach(b => {
 });
 
 /* ================= files ================= */
-$('btnFiles').onclick = ()=>{ $('filePanel').classList.add('open'); syncPanelLayout(); if(authed) fsReq(fsCur||''); };
+$('btnFiles').onclick = ()=>{ $('filePanel').classList.add('open'); syncPanelLayout(); if(authed){ if(shareView) send({t:'share-list'}); else fsReq(fsCur||''); } };
 $('btnCloseFiles').onclick = ()=>{ $('filePanel').classList.remove('open'); syncPanelLayout(); };
 $('drop').onclick = ()=> $('fileInput').click();
 $('btnPickFiles').onclick = ()=> $('fileInput').click();
@@ -1439,6 +1449,55 @@ function updateFsSel(){
   $('fsDlSel').disabled = !fsSel.size;
   $('fsDlSel').textContent = fsSel.size ? ('下载所选('+fsSel.size+')') : '下载所选';
 }
+/* ---- 分享目录：手机系统分享面板「分享到随手控」的文件索引（最近 7 天） ---- */
+let fsReturnPath='';
+function setShareView(on){
+  shareView=!!on;
+  $('fsShare').textContent=shareView?'返回浏览':'分享目录';
+  $('fsMultiBtn').style.display=shareView?'none':'';
+  $('fsShareClear').style.display=shareView?'':'none';
+  $('fsUp').disabled=shareView;
+  $('btnDl').style.display='none';
+  if(shareView){ fsMulti=false; fsSel.clear(); updateFsSel(); }
+}
+function renderShare(m){
+  fsLast=null; fsCur=''; fsParent='';
+  setShareView(true);
+  $('fsPath').textContent='分享目录（最近 7 天）';
+  $('fsHint').textContent='';
+  const box=$('fsList'); box.innerHTML='';
+  const es=m.entries||[];
+  if(!es.length){
+    const em=document.createElement('div'); em.className='hint';
+    em.textContent='还没有分享过文件。在手机上点「分享」，选择随手控即可。';
+    box.appendChild(em);
+    $('fsHint').textContent='仅保留最近 7 天'+(m.dir?' · '+m.dir:'');
+    return;
+  }
+  const pad=v=>String(v).padStart(2,'0');
+  es.forEach(e=>{
+    const row=document.createElement('div'); row.className='fsrow'+(e.ok?'':' dead');
+    const nm=document.createElement('span'); nm.className='fsname'; nm.textContent=e.name;
+    const meta=document.createElement('span'); meta.className='fsmeta';
+    const t=new Date(e.mtime||Date.now());
+    const when=(t.getMonth()+1)+'-'+pad(t.getDate())+' '+pad(t.getHours())+':'+pad(t.getMinutes());
+    meta.textContent=(e.copy?'副本 · ':'')+fmtSize(e.size||0)+' · '+when+(e.ok?'':' · 已找不到');
+    row.appendChild(nm); row.appendChild(meta);
+    if(e.ok) row.onclick=()=>{ if(authed) fsDownload(e.path, e.name, e.size||0); };
+    box.appendChild(row);
+  });
+  $('fsHint').textContent='共 '+es.length+' 个 · 仅保留最近 7 天'+(m.dir?' · '+m.dir:'');
+}
+$('fsShare').onclick=()=>{
+  if(!authed){ toast('请先连接'); return; }
+  if(shareView){ setShareView(false); fsReq(fsReturnPath||''); }
+  else { fsReturnPath=fsCur||''; send({t:'share-list'}); }
+};
+$('fsShareClear').onclick=()=>{
+  if(!confirm('清空分享目录？只删除随手控复制出来的副本，手机里的原文件不受影响。')) return;
+  send({t:'share-clear'});
+};
+
 /* 下载分发：先弹确认框防误点；直连走专用 HTTP（带进度/速度，不挤视频流），中继回退旧 fs-get 流通道。
    同一文件正在下载/已暂停时再点不会重复加任务（避免连点几下堆出一堆重复任务） */
 function fsDownload(path, name, size, skipConfirm){
@@ -1451,9 +1510,9 @@ function fsDownload(path, name, size, skipConfirm){
   if(canHttp()) httpDownload(path, name, size);
   else { send({t:'fs-get', path}); toast('正在下载：'+name); }
 }
-$('fsUp').onclick=()=>{ if(fsParent) fsReq(fsParent); };
-$('fsRefresh').onclick=()=>fsReq(fsCur||'');
-$('fsMultiBtn').onclick=()=>{ fsMulti=!fsMulti; if(!fsMulti) fsSel.clear(); $('fsMultiBtn').textContent=fsMulti?'退出多选':'多选'; fsReq(fsCur||''); updateFsSel(); };
+$('fsUp').onclick=()=>{ if(shareView) return; if(fsParent) fsReq(fsParent); };
+$('fsRefresh').onclick=()=>{ if(shareView){ if(authed) send({t:'share-list'}); } else fsReq(fsCur||''); };
+$('fsMultiBtn').onclick=()=>{ if(shareView) return; fsMulti=!fsMulti; if(!fsMulti) fsSel.clear(); $('fsMultiBtn').textContent=fsMulti?'退出多选':'多选'; fsReq(fsCur||''); updateFsSel(); };
 $('fsSelClear').onclick=()=>{ fsSel.clear(); fsReq(fsCur||''); updateFsSel(); };
 $('fsDlSel').onclick=()=>{
   if(!fsSel.size) return;

@@ -37,6 +37,7 @@ import com.pocketcontrol.host.ime.RemoteIme
 import com.pocketcontrol.host.relay.RelayClient
 import com.pocketcontrol.host.server.HostServer
 import com.pocketcontrol.host.shell.ShellBridge
+import com.pocketcontrol.host.share.ShareStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -804,6 +805,8 @@ class SessionService : Service() {
             "open-fs-dir" -> openFsDir(j.optString("path"))
             "quality" -> applyQuality(j.optString("preset"))
             "editq" -> sendEditRects()
+            "share-list" -> sendShareList()
+            "share-clear" -> clearShares()
             // 主控迟迟收不到首帧时请求一个关键帧。只打标记，不重建编码器：
             // 重建会摘挂 VirtualDisplay 的 Surface，MIUI 上挂回后镜像不再刷新（画面卡在最后一帧）
             "kf" -> encoder?.requestKeyframe()
@@ -1439,6 +1442,42 @@ class SessionService : Service() {
                 return@thread
             }
             startDownloadFile(f)
+        }
+    }
+
+    // ================= 系统分享目录（只记位置，拿不到路径才复制） =================
+
+    /** 分享接收页收完文件后通知主控；正在看分享目录的页面会立即刷新 */
+    fun onShareAdded(n: Int) {
+        if (!isSessionActive || n <= 0) return
+        broadcastText(JSONObject().put("t", "share-changed").put("n", n).toString())
+    }
+
+    private fun sendShareList() {
+        thread { broadcastText(buildShareListJson()) }
+    }
+
+    private fun buildShareListJson(): String = try {
+        val entries = JSONArray()
+        for (it in ShareStore.list(this)) {
+            val ok = try { File(it.path).isFile } catch (_: Throwable) { false }
+            entries.put(JSONObject()
+                .put("name", it.name).put("path", it.path)
+                .put("size", it.size).put("mtime", it.mtime)
+                .put("copy", it.copy).put("ok", ok))
+        }
+        JSONObject().put("t", "share-list")
+            .put("dir", ShareStore.inboxPath(this)).put("entries", entries).toString()
+    } catch (_: Throwable) {
+        JSONObject().put("t", "share-list").put("entries", JSONArray()).toString()
+    }
+
+    /** 清空索引并删除我们复制出来的副本；原文件不动 */
+    private fun clearShares() {
+        thread {
+            val n = ShareStore.clear(this)
+            log("已清空分享目录（$n 项）")
+            broadcastText(buildShareListJson())
         }
     }
 

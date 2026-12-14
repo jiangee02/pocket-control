@@ -38,6 +38,13 @@ const FAKE_FS = {
   "/sdcard/DCIM/Camera": [ { name: "IMG_0001.jpg", dir: false, size: 3145728 } ],
 };
 function fsParentOf(p) { if (p === "/sdcard") return ""; const i = p.lastIndexOf("/"); return i <= 0 ? "" : p.substring(0, i); }
+// 模拟手机分享面板收到的文件（含一条源文件已不存在的，用于测试网页置灰样式）
+let MOCK_SHARES = [
+  { name: "发票.pdf", path: "/sdcard/Documents/发票.pdf", size: 238912, mtime: Date.now() - 3600e3, copy: false, ok: true },
+  { name: "会议纪要.docx", path: "/sdcard/Download/随手控/分享/会议纪要.docx", size: 45120, mtime: Date.now() - 2 * 86400e3, copy: true, ok: true },
+  { name: "旧照片.jpg", path: "/sdcard/Download/随手控/分享/旧照片.jpg", size: 1048576, mtime: Date.now() - 6 * 86400e3, copy: true, ok: false },
+];
+const SHARE_DIR = "/sdcard/Download/随手控/分享";
 function dimsFor(q) {
   return { low: [480, 1066], mid: [720, 1600], high: [1080, 2400], orig: [1440, 3200] }[q] || [720, 1600];
 }
@@ -357,6 +364,15 @@ wss.on("connection", (ws) => {
       console.log("  → 浏览目录:", p);
       if (!entries) broadcastText(JSON.stringify({ t: "fs-err", code: "notfound", s: "目录不存在" }));
       else broadcastText(JSON.stringify({ t: "fs-list", path: p, parent: fsParentOf(p), entries: entries.map(e => ({ name: e.name, dir: e.dir, size: e.size || 0, mtime: Date.now() })) }));
+    }
+    else if (j.t === "share-list") {
+      console.log("  → 分享目录列表:", MOCK_SHARES.length, "项");
+      broadcastText(JSON.stringify({ t: "share-list", dir: SHARE_DIR, entries: MOCK_SHARES }));
+    }
+    else if (j.t === "share-clear") {
+      MOCK_SHARES = [];
+      console.log("  → 清空分享目录");
+      broadcastText(JSON.stringify({ t: "share-list", dir: SHARE_DIR, entries: MOCK_SHARES }));
     }
     else if (j.t === "fs-get") {
       const p = j.path || ""; const name = p.substring(p.lastIndexOf("/") + 1); const id = ++dlIdMock;
