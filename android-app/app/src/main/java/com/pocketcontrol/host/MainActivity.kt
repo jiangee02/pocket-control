@@ -20,7 +20,6 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.RadioGroup
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -29,6 +28,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import com.pocketcontrol.host.service.RcAccessibilityService
 import com.pocketcontrol.host.service.SessionService
 import moe.shizuku.server.IShizukuService
 import rikka.shizuku.Shizuku
@@ -55,12 +55,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var imgQr: ImageView
     private lateinit var spQuality: Spinner
     private lateinit var etPort: EditText
-    private lateinit var rgMode: RadioGroup
-    private lateinit var etRelay: EditText
     private lateinit var swAutoAcc: CheckBox
     private lateinit var etPin: EditText
     private lateinit var btnNewPin: Button
     private lateinit var btnCopyLog: Button
+    private lateinit var cardPerms: LinearLayout
+    private lateinit var tvPermHint: TextView
+    private lateinit var btnPerms: Button
 
     private var sessionUrls: List<String> = emptyList()
 
@@ -121,6 +122,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         Pref.init(this)
         setContentView(R.layout.activity_main)
+        // 投屏时本应用界面必须能被采集：任何 FLAG_SECURE 都会让主控看到整块黑屏（系统标记为隐私保护）
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
 
         btnShizuku = findViewById(R.id.btnShizuku)
         btnStart = findViewById(R.id.btnStart)
@@ -135,19 +138,25 @@ class MainActivity : AppCompatActivity() {
         imgQr = findViewById(R.id.imgQr)
         spQuality = findViewById(R.id.spQuality)
         etPort = findViewById(R.id.etPort)
-        rgMode = findViewById(R.id.rgMode)
-        etRelay = findViewById(R.id.etRelay)
         swAutoAcc = findViewById(R.id.swAutoAcc)
         etPin = findViewById(R.id.etPin)
+        // 安卓 15 起「敏感内容」会在投屏里被系统涂黑。PIN 只是配对码，明确声明不敏感，
+        // 否则整个界面在录屏/投屏里会显示成「隐私保护」黑屏（2.0.2 没有这个问题）。
+        if (Build.VERSION.SDK_INT >= 35) {
+            etPin.contentSensitivity = android.view.View.CONTENT_SENSITIVITY_NOT_SENSITIVE
+        }
         btnNewPin = findViewById(R.id.btnNewPin)
         btnCopyLog = findViewById(R.id.btnCopyLog)
+        cardPerms = findViewById(R.id.cardPerms)
+        tvPermHint = findViewById(R.id.tvPermHint)
+        btnPerms = findViewById(R.id.btnPerms)
 
         tvLog.movementMethod = ScrollingMovementMethod()
 
         // ---- 设置初始化 ----
         spQuality.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item,
-            arrayOf("流畅 480p", "均衡 720p", "高清 1080p", "原画（最高）")
+            arrayOf("流畅（省流）", "均衡 720p", "高清 1080p", "原画（最高）")
         )
         spQuality.setSelection(QUALITIES.indexOf(Pref.quality).coerceAtLeast(0))
         spQuality.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -167,23 +176,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 中继功能未启用时整块隐藏「连接方式 / 中继地址」，只保留直连端口，设置页更干净
-        val relayOn = Pref.relayEnabled
-        findViewById<android.view.View>(R.id.lbMode).visibility = if (relayOn) android.view.View.VISIBLE else android.view.View.GONE
-        rgMode.visibility = if (relayOn) android.view.View.VISIBLE else android.view.View.GONE
-        etRelay.visibility = if (relayOn) android.view.View.VISIBLE else android.view.View.GONE
-        if (relayOn) {
-            if (Pref.mode == "relay") rgMode.check(R.id.rbRelay) else rgMode.check(R.id.rbDirect)
-            etRelay.isEnabled = Pref.mode == "relay"
-            rgMode.setOnCheckedChangeListener { _, id ->
-                Pref.mode = if (id == R.id.rbRelay) "relay" else "direct"
-                etRelay.isEnabled = Pref.mode == "relay"
-            }
-            etRelay.setText(Pref.relayUrl)
-            etRelay.setOnFocusChangeListener { _, hasFocus ->
-                if (!hasFocus) Pref.relayUrl = etRelay.text.toString().trim()
-            }
-        }
         swAutoAcc.isChecked = Pref.autoCloseAcc
         swAutoAcc.setOnCheckedChangeListener { _, c -> Pref.autoCloseAcc = c }
         etPin.setText(Pref.pin)
@@ -219,18 +211,64 @@ class MainActivity : AppCompatActivity() {
         // ---- Shizuku ----
         Shizuku.addBinderReceivedListenerSticky { runOnUiThread { refreshShizuku() } }
         Shizuku.addRequestPermissionResultListener(reqListener)
-
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
         refreshShizuku()
+
+        // ---- 运行权限（全部是系统权限，不需要 Shizuku 常驻） ----
+        btnPerms.setOnClickListener { startPermFlow() }
+        refreshPerms()
+        handlePermIntent(intent)
+        // 首次打开就逐项申请；之后仅在功能真的用到时再提醒（通知点进来 / 电脑侧请求）
+        if (!Pref.permIntroDone) {
+            Pref.permIntroDone = true
+            if (missingPerms().isNotEmpty()) android.os.Handler(mainLooper).postDelayed({ showPermIntro() }, 350)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) handlePermIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) return
+        // 获得焦点时 App 可以读剪贴板：后台线程更新统一缓存，不卡 Activity 首帧。
+        ClipboardBridge.markForeground(this, true)
+        thread { ClipboardBridge.captureForeground(applicationContext) }
+    }
+
+    /** 返回键 = 退到后台继续会话；真正结束用「结束会话」，或从最近任务里划掉 */
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        moveTaskToBack(true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        SessionService.uiVisible = true
+        if (hasWindowFocus()) {
+            ClipboardBridge.markForeground(this, true)
+            thread { ClipboardBridge.captureForeground(applicationContext) }
+        }
+        refreshPerms()
+        // 从系统授权页回来：继续问下一项（已经问过的不会再弹，最多每项一次）
+        if (permChain) window.decorView.post { askNextPerm() }
+    }
+
+    override fun onPause() {
+        SessionService.uiVisible = false
+        ClipboardBridge.markForeground(this, false)
+        super.onPause()
     }
 
     override fun onStart() {
         super.onStart()
-        try { registerReceiver(qualityReceiver, IntentFilter(SessionService.ACTION_QUALITY)) } catch (_: Throwable) {}
+        try {
+            // targetSdk 35：动态注册的非系统广播必须显式声明是否导出，否则 Android 14+ 抛 SecurityException
+            androidx.core.content.ContextCompat.registerReceiver(
+                this, qualityReceiver, IntentFilter(SessionService.ACTION_QUALITY),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (_: Throwable) {}
     }
 
     override fun onStop() {
@@ -242,6 +280,150 @@ class MainActivity : AppCompatActivity() {
         Shizuku.removeRequestPermissionResultListener(reqListener)
         if (isFinishing) SessionService.uiCb = null
         super.onDestroy()
+    }
+
+    // ================= 运行权限：通知 / 所有文件访问 / 后台弹出界面 =================
+    // 三项都是系统权限（不需要 Shizuku 常驻）：首次打开逐项申请，之后只在真正用到时再提醒。
+
+    private val askedPerms = mutableSetOf<String>()
+    private var permChain = false
+    /** 同一时间只允许一个授权对话框：避免通知点进来 + onResume 链式询问叠在一起 */
+    private var permDialogShowing = false
+
+    private fun missingPerms(): List<String> {
+        val miss = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) miss.add("noti")
+        if (Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) miss.add("files")
+        if (!android.provider.Settings.canDrawOverlays(this)) miss.add("overlay")
+        return miss
+    }
+
+    private fun permTitle(need: String) = when (need) {
+        "noti" -> "允许通知"
+        "files" -> "允许访问手机文件"
+        else -> "允许后台打开界面"
+    }
+
+    private fun permShort(need: String) = when (need) {
+        "noti" -> "通知"
+        "files" -> "手机文件"
+        else -> "后台打开界面"
+    }
+
+    /** 一句话说明，不放长段落 */
+    private fun permDesc(need: String) = when (need) {
+        "noti" -> "用于显示会话状态和权限提醒。"
+        "files" -> "用于在电脑上浏览和打开手机文件。"
+        else -> "用于从电脑直接打开手机上的界面。"
+    }
+
+    private fun refreshPerms() {
+        val miss = missingPerms()
+        cardPerms.visibility = if (miss.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+        if (miss.isEmpty()) return
+        tvPermHint.text = "未开启：" + miss.joinToString("、") { permShort(it) }
+    }
+
+    private fun showPermIntro() {
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("完成 3 项权限")
+            .setMessage("按提示逐项开启即可。")
+            .setPositiveButton("开始") { _, _ -> startPermFlow() }
+            .setNegativeButton("稍后") { _, _ -> }
+            .show()
+    }
+
+    private fun startPermFlow() {
+        askedPerms.clear()
+        permChain = true
+        askNextPerm()
+    }
+
+    /** 逐项询问还缺的权限：每项只问一次，授权页回来后自动接着问下一项 */
+    private fun askNextPerm() {
+        val next = missingPerms().firstOrNull { it !in askedPerms }
+        if (next == null) {
+            permChain = false
+            refreshPerms()
+            return
+        }
+        askedPerms.add(next)
+        showPermDialog(next)
+    }
+
+    private fun showPermDialog(need: String) {
+        if (isFinishing || isDestroyed || permDialogShowing) return
+        permDialogShowing = true
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(permTitle(need))
+            .setMessage(permDesc(need))
+            .setPositiveButton("去开启") { _, _ ->
+                permDialogShowing = false
+                openPermSettings(need)
+            }
+            .setNegativeButton("以后再说") { _, _ ->
+                permDialogShowing = false
+                askNextPerm()
+            }
+            .setOnDismissListener { permDialogShowing = false }
+            .show()
+    }
+
+    private fun openPermSettings(need: String) {
+        try {
+            when (need) {
+                "noti" -> if (Build.VERSION.SDK_INT >= 33)
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        else toast("当前系统无需单独授予通知权限")
+                "files" -> {
+                    if (Build.VERSION.SDK_INT < 30) {
+                        toast("当前系统无需单独授予所有文件访问")
+                        return
+                    }
+                    val i = Intent(
+                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        android.net.Uri.parse("package:$packageName")
+                    )
+                    try {
+                        startActivity(i)
+                    } catch (_: Throwable) {
+                        // 少数 ROM 不支持带包名的入口，退到总开关页面
+                        startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    }
+                }
+                else -> {
+                    val i = Intent(
+                        android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:$packageName")
+                    )
+                    try {
+                        startActivity(i)
+                    } catch (_: Throwable) {
+                        startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            toast("无法打开系统授权页：${t.message}")
+        }
+    }
+
+    /** 通知点进来（电脑侧用到某项功能但手机没授权）：直接在手机上弹授权对话框 */
+    private fun handlePermIntent(i: Intent) {
+        val need = i.getStringExtra("perm") ?: return
+        i.removeExtra("perm")
+        val valid = when (need) {
+            "noti", "files", "overlay" -> true
+            else -> false
+        }
+        if (!valid) return
+        askedPerms.clear()
+        askedPerms.add(need)   // 这一项现在就问，链式流程里不再重复
+        permChain = true
+        window.decorView.post { if (need in missingPerms()) showPermDialog(need) else askNextPerm() }
     }
 
     // ================= Shizuku 授权 =================
@@ -374,18 +556,23 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetTextI18n")
     private fun onStartSession() {
         if (!AccessUtil.canWrite(this)) {
-            val shizukuOk = try { Shizuku.pingBinder() } catch (e: Throwable) { false }
-            if (shizukuOk) {
-                toast("授权尚未生效，正在自动修复…")
-                grantNow(false)
-            } else {
-                toast("授权尚未生效，请启动 Shizuku，或完全退出应用后重新尝试")
+            // 无障碍已经打开（或已绑定）就不需要 Shizuku：运行时只用系统权限
+            val accReady = RcAccessibilityService.instance != null || AccessUtil.isEnabled(this)
+            if (!accReady) {
+                val shizukuOk = try { Shizuku.pingBinder() } catch (e: Throwable) { false }
+                if (shizukuOk) {
+                    toast("授权尚未生效，正在自动修复…")
+                    grantNow(false)
+                    return
+                }
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle("需要 Shizuku 授权")
+                    .setMessage("请先在 Shizuku 中完成授权。")
+                    .setPositiveButton("去授权") { _, _ -> onShizuku() }
+                    .setNegativeButton("取消") { _, _ -> }
+                    .show()
+                return
             }
-            return
-        }
-        if (Pref.relayEnabled && Pref.mode == "relay" && Pref.relayUrl.isBlank()) {
-            toast("中继模式需要先填写中继服务器地址")
-            return
         }
         if (!commitPin()) return
         // 通知权限弹窗和投屏授权弹窗不能同时拉起：MIUI 上后者会被顶掉/直接返回取消。
@@ -429,15 +616,6 @@ class MainActivity : AppCompatActivity() {
                 btnStart.isEnabled = false
                 btnStop.isEnabled = true
                 fillDirectUrls()
-            }
-            "relay-ready" -> {
-                boxSession.visibility = android.view.View.VISIBLE
-                btnStart.isEnabled = false
-                btnStop.isEnabled = true
-                val pin = SessionService.instance?.sessionPin ?: "------"
-                tvUrls.text = "主控浏览器打开：\n$data"
-                tvPin.text = "PIN：$pin"
-                makeQr(data)
             }
             // 连接/断开已由 SessionService 记日志（带 2 秒去抖），这里不再重复追加
             "client", "saved" -> {}

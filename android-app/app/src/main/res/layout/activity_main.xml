@@ -306,7 +306,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
-                android:text="服务端口（直连模式）" />
+                android:text="服务端口" />
 
             <EditText
                 android:id="@+id/etPort"
@@ -316,46 +316,6 @@
                 android:layout_marginTop="6dp"
                 android:inputType="number"
                 android:maxLength="5" />
-
-            <TextView
-                android:id="@+id/lbMode"
-                style="@style/FieldLabel"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="14dp"
-                android:text="连接方式" />
-
-            <RadioGroup
-                android:id="@+id/rgMode"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:orientation="vertical">
-
-                <RadioButton
-                    android:id="@+id/rbDirect"
-                    style="@style/ChoiceRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:checked="true"
-                    android:text="直连（局域网 / 虚拟局域网）" />
-
-                <RadioButton
-                    android:id="@+id/rbRelay"
-                    style="@style/ChoiceRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="中继服务器" />
-            </RadioGroup>
-
-            <EditText
-                android:id="@+id/etRelay"
-                style="@style/FieldInput"
-                android:layout_width="match_parent"
-                android:layout_height="46dp"
-                android:layout_marginTop="6dp"
-                android:hint="中继地址，如 1.2.3.4:8787"
-                android:inputType="textUri" />
 
             <CheckBox
                 android:id="@+id/swAutoAcc"
@@ -394,6 +354,7 @@
                     android:layout_weight="1"
                     android:fontFamily="monospace"
                     android:inputType="number"
+                    android:importantForAutofill="no"
                     android:letterSpacing="0.2"
                     android:maxLength="6" />
 
@@ -454,6 +415,39 @@
                 android:text=""
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
+        </LinearLayout>
+
+        <!-- 权限提示条：只在有权限没开时出现，全部就绪后自动隐藏 -->
+        <LinearLayout
+            android:id="@+id/cardPerms"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:background="@drawable/bg_card"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="16dp"
+            android:paddingTop="12dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="12dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvPermHint"
+                style="@style/FieldHint"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:lineSpacingExtra="2dp"
+                android:text="权限不完整" />
+
+            <Button
+                android:id="@+id/btnPerms"
+                style="@style/BtnSoftSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginStart="10dp"
+                android:text="去开启" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

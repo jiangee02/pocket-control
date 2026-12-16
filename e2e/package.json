@@ -1,0 +1,12 @@
+{
+  "name": "shoushoukong-e2e",
+  "private": true,
+  "description": "随手控端到端自检脚本（模拟被控端 + 协议/加密校验）",
+  "scripts": {
+    "mock": "node mock-host.js",
+    "test": "node test-protocol.js"
+  },
+  "dependencies": {
+    "ws": "^8.22.1"
+  }
+}

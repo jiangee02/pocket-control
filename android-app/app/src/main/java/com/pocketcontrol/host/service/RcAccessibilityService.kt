@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -39,13 +40,16 @@ class RcAccessibilityService : AccessibilityService() {
 
         /**
          * 每段续笔的时长（ms）。无障碍 dispatchGesture 只接受「有时长的笔画」，
-         * 且必须等上一段 onCompleted 才能续写，所以这个值直接等于触控的采样周期：
-         * 之前固定 16ms（≈60Hz），长按拖动时手指已经在屏幕走了，画面还停在上一段，
-         * 手感是「拖不动/跟不上」。压到 10ms 明显更跟手；
-         * 低端机上过短会被系统拒绝派发，此时自动回退到 16ms（见 [dispatchTouch]）。
+         * 且必须等上一段 onCompleted 才能续写，所以这个值直接等于触控采样周期。
+         * 实测 10ms 在部分机型上会被系统节流/拒绝，表现为「拖动一顿一顿、越拖越钝」，
+         * 默认回到 16ms（≈60Hz）的稳定档位；被拒绝时仍会自动回退到 24ms。
          */
         @Volatile
-        var touchIntervalMs = 10
+        var touchIntervalMs = 16
+        private const val TOUCH_SAFE_MS = 16
+        /** 判定「点按」的容差：位移像素与按压时长（超过就按拖动处理） */
+        private const val TAP_SLOP = 14.0
+        private const val TAP_MAX_MS = 400L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -123,6 +127,24 @@ class RcAccessibilityService : AccessibilityService() {
             }
             false
         } catch (_: Throwable) { false }
+    }
+
+    /** 输入法窗口占屏幕高度的比例（0 表示没有输入法）。
+     *  系统在投屏/录屏时会把输入法窗口涂成黑块，主控据此把这块区域盖成半透明面板。 */
+    fun imeHeightRatio(): Float {
+        return try {
+            val ws = windows ?: return 0f
+            val (_, h) = dispSize()
+            if (h <= 0) return 0f
+            val r = android.graphics.Rect()
+            var best = 0
+            for (w in ws) {
+                if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                w.getBoundsInScreen(r)
+                if (r.height() > best) best = r.height()
+            }
+            (best.toFloat() / h).coerceIn(0f, 0.7f)
+        } catch (_: Throwable) { 0f }
     }
 
     private fun dispSize(): Pair<Int, Int> {
@@ -317,27 +339,80 @@ class RcAccessibilityService : AccessibilityService() {
         ))
         handler.post {
             if (action == "down") pendingScroll = 0
-            val last = touchQueue.peekLast()
-            if (action == "move" && last?.action == "move" && last.pointer == p) {
-                touchQueue.removeLast()
-            }
-            touchQueue.addLast(command)
-            // 队列上限：链路抖动时旧 move 已经没有意义（画面早就过去了），
-            // 无上限会让「手指抬起」排在一堆过期坐标后面，表现为松手后画面还在滑
-            while (touchQueue.size > MAX_TOUCH_QUEUE) {
-                val it = touchQueue.iterator()
-                var dropped = false
-                while (it.hasNext()) {
-                    if (it.next().action == "move") { it.remove(); dropped = true; break }
+            when (action) {
+                "down" -> {
+                    // 先攒住「按下」：单指点按在抬起时改用 shell 注入真实触摸，
+                    // 系统文件管理器/安装器会过滤无障碍合成的手势（只有水波纹、点了没反应）
+                    if (pendingTap != null) flushPendingTap()
+                    if (strokes.containsKey(p)) return@post
+                    pendingTap = command
+                    pendingTapAt = SystemClock.elapsedRealtime()
                 }
-                if (!dropped) break
+                "move" -> {
+                    val pt = pendingTap
+                    if (pt != null) {
+                        if (pt.pointer != p) flushPendingTap()
+                        else if (dist(pt.point, command.point) <= TAP_SLOP) return@post
+                        else flushPendingTap()
+                    }
+                    enqueueTouch(command)
+                    drainTouches()
+                }
+                else -> {   // up
+                    val pt = pendingTap
+                    if (pt != null && pt.pointer == p) {
+                        pendingTap = null
+                        val quick = SystemClock.elapsedRealtime() - pendingTapAt <= TAP_MAX_MS
+                        if (quick && dist(pt.point, command.point) <= TAP_SLOP &&
+                            SessionService.instance?.tapAt(pt.point.x, pt.point.y) == true) {
+                            return@post          // 真实触摸已注入，不再走无障碍手势
+                        }
+                        enqueueTouch(pt)
+                    } else if (pt != null) {
+                        flushPendingTap()
+                    }
+                    enqueueTouch(command)
+                    drainTouches()
+                }
             }
-            drainTouches()
+        }
+    }
+
+    private var pendingTap: TouchCommand? = null
+    private var pendingTapAt = 0L
+
+    private fun dist(a: PointF, b: PointF): Double =
+        Math.hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble())
+
+    /** 攒住的按下不是点按（拖动/多指）：补发按下，交回无障碍手势链路 */
+    private fun flushPendingTap() {
+        val c = pendingTap ?: return
+        pendingTap = null
+        enqueueTouch(c)
+        drainTouches()
+    }
+
+    private fun enqueueTouch(command: TouchCommand) {
+        if (command.action == "move") {
+            val last = touchQueue.peekLast()
+            if (last?.action == "move" && last.pointer == command.pointer) touchQueue.removeLast()
+        }
+        touchQueue.addLast(command)
+        // 队列上限：链路抖动时旧 move 已经没有意义（画面早就过去了），
+        // 无上限会让「手指抬起」排在一堆过期坐标后面，表现为松手后画面还在滑
+        while (touchQueue.size > MAX_TOUCH_QUEUE) {
+            val it = touchQueue.iterator()
+            var dropped = false
+            while (it.hasNext()) {
+                if (it.next().action == "move") { it.remove(); dropped = true; break }
+            }
+            if (!dropped) break
         }
     }
 
     fun resetTouches() {
         handler.post {
+            pendingTap = null
             touchQueue.clear()
             pendingScroll = 0
             releaseRequested = true
@@ -438,8 +513,8 @@ class RcAccessibilityService : AccessibilityService() {
             // 连续被拒多半是间隔压得太短（低端机 dispatchGesture 有节流），
             // 回退到 16ms 后立刻重发一次当前这一段，而不是丢掉队列让用户重新按一遍。
             // touchIntervalMs 已是 16 时再失败才会真正放弃（见下面的清理分支），不会无限递归。
-            if (touchIntervalMs < 16) {
-                touchIntervalMs = 16
+            if (touchIntervalMs < TOUCH_SAFE_MS) {
+                touchIntervalMs = TOUCH_SAFE_MS
                 dispatchTouch(newP)
                 return
             }

@@ -22,8 +22,8 @@ e2e/assets/
 .codex/
 .impeccable/
 
-# Node 依赖（部署时 npm install 即可）
-relay-server/node_modules/
+# Node 依赖（自检脚本用，npm install 生成）
+node_modules/
 
 # 编辑器与系统文件
 .idea/

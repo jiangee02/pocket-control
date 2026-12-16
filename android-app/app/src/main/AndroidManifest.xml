@@ -9,7 +9,13 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
-    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
+    <!-- 从电脑（后台）拉起手机界面需要它：没有这个权限，MIUI 会把系统页面开成小窗或干脆不给反应 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <!-- 打开/安装传输过来的 APK：先经 FileProvider 授权给系统安装器，否则会提示「没有权限安装」 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- 仅通过 Shizuku/shell 授予；普通安装不会获得，lint 的 ProtectedPermissions 属预期 -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
     <!-- 网页文件管理：由 Shizuku 桥接以 shell 特权 appops 授予「所有文件访问」，浏览/下载手机存储 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
@@ -38,6 +44,14 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Transparent"/>
+
+        <activity
+            android:name=".ClipboardActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
             android:taskAffinity=""
             android:theme="@style/Theme.Transparent"/>
 
@@ -96,12 +110,31 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+
+        <!-- 打开传输过来的文件（尤其 APK）时把文件授权给目标应用/系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths"/>
+        </provider>
     </application>
 
     <queries>
         <package android:name="moe.shizuku.privileged.api"/>
         <intent>
             <action android:name="rikka.shizuku.intent.action.REQUEST_AUTHORIZATION"/>
+        </intent>
+        <!-- Android 11+ 包可见性：查询真正能定位 DocumentsProvider 目录的系统文件管理器 -->
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:mimeType="vnd.android.document/directory"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT_TREE"/>
         </intent>
     </queries>
 </manifest>

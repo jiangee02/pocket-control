@@ -12,6 +12,16 @@ import com.pocketcontrol.host.service.SessionService
  */
 class PickerActivity : AppCompatActivity() {
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) ClipboardBridge.markForeground(this, true)
+    }
+
+    override fun onPause() {
+        ClipboardBridge.markForeground(this, false)
+        super.onPause()
+    }
+
     private val picker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) SessionService.instance?.startDownload(uri)

@@ -111,6 +111,13 @@ class ShellBridge {
     fun injectKey(code: Int) { if (alive) send("key $code") }
     fun paste() { if (alive) send("paste") }
 
+    /** 真实触摸点按（系统应用只认真实触摸注入）。返回 false 表示桥接不可用，调用方回退无障碍。 */
+    fun tap(x: Int, y: Int): Boolean {
+        if (!alive) return false
+        send("tap $x $y")
+        return true
+    }
+
     /** 带应答的按键注入（可连发多次）；失败/超时返回 false，调用方回退无障碍 */
     fun key(code: Int, times: Int = 1, timeoutMs: Long = 700): Boolean {
         if (!alive) return false
@@ -137,6 +144,30 @@ class ShellBridge {
     }
     fun grantFiles(pkg: String) { if (alive) send("grantfiles $pkg") }
     fun grantClip(pkg: String) { if (alive) send("grantclip $pkg") }
+
+    /** 以 shell 身份 `am start -W` 打开组件，并按回显判断是否真的启动成功；
+     *  失败返回 false，调用方退回无障碍/直接 startActivity，绝不假报成功。 */
+    fun startActivity(component: String, uri: String?, mime: String?, timeoutMs: Long = 4000): Boolean {
+        if (!alive) { lastError = "系统级桥接未连接"; return false }
+        val id = System.nanoTime().toString()
+        val q = SynchronousQueue<Pair<Boolean, String>>()
+        acks[id] = q
+        val c = Base64.encodeToString(component.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val u = Base64.encodeToString((uri ?: "").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        send("start $id $c $u ${mime ?: "*/*"}")
+        val r = try {
+            q.poll(timeoutMs, TimeUnit.MILLISECONDS)
+        } finally { acks.remove(id) }
+        if (r?.first == true) { lastError = ""; return true }
+        lastError = r?.second ?: "超时"
+        log?.invoke("shell 打开界面失败：$lastError")
+        return false
+    }
+
+    /** 最近一次 shell 调用失败的原因（用于把真实原因回传主控） */
+    @Volatile
+    var lastError: String = ""
+        private set
 
     /** 以 shell 特权读系统剪贴板（绕过后台读限制）；桥接不可用/超时返回 null */
     fun getClip(timeoutMs: Long = 1500): ClipResult? {

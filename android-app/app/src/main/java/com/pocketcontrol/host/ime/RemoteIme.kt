@@ -26,7 +26,10 @@ class RemoteIme : InputMethodService() {
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
-    override fun onEvaluateInputViewShown(): Boolean = false
+    override fun onEvaluateInputViewShown(): Boolean {
+        super.onEvaluateInputViewShown()
+        return false   // 远程输入用主控端键盘，不在被控端弹出输入法面板
+    }
 
     private fun ic() = currentInputConnection
 

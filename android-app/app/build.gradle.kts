@@ -21,8 +21,8 @@ android {
         // 安卓 14+ 禁止 targetSdk>33 的应用读取输入法/无障碍设置（enabled_input_methods 等），
         // 会影响诊断与自动启用无障碍；侧载应用不受商店 targetSdk 限制，故定为 33
         targetSdk = 33
-        versionCode = 201
-        versionName = "2.0.1"
+        versionCode = 300
+        versionName = "3.0.0"
         buildToolsVersion = "35.0.0"
     }
 
@@ -77,9 +77,6 @@ dependencies {
     // 内置 HTTP + WebSocket 服务器（托管主控网页）
     implementation("org.nanohttpd:nanohttpd:2.3.1")
     implementation("org.nanohttpd:nanohttpd-websocket:2.3.1")
-
-    // 中继模式客户端
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // 二维码（会话地址展示）
     implementation("com.google.zxing:core:3.5.3")

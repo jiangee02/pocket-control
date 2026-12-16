@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
@@ -44,6 +45,14 @@ object ShellMain {
                 when (cmd) {
                     "ping" -> out.println("PONG")
                     "key" -> { injectKey(arg.toInt()); out.println("OK key") }
+                    // 真实触摸注入：系统文件管理器/安装器只对真实触摸有反应（无障碍手势只有水波纹）
+                    "tap" -> {
+                        val sp = arg.trim().split(' ')
+                        val x = sp.getOrNull(0)?.toFloatOrNull() ?: 0f
+                        val y = sp.getOrNull(1)?.toFloatOrNull() ?: 0f
+                        try { injectTap(x, y); out.println("OK tap") }
+                        catch (t: Throwable) { out.println("ERR tap ${b64(describe(t))}") }
+                    }
                     "paste" -> { injectKey(279); out.println("OK paste") }
                     // 带应答的按键注入：可带次数（删除多个字符）；失败时 App 会退回无障碍输入
                     "keyack" -> {
@@ -63,6 +72,33 @@ object ShellMain {
                     "clipget" -> out.println("CLIP $arg ${clipResponse()}")
                     "grantfiles" -> { appops("MANAGE_EXTERNAL_STORAGE", arg); out.println("OK grantfiles") }
                     "grantclip" -> { appops("READ_CLIPBOARD", arg); out.println("OK grantclip") }
+                    // 以 shell 身份 `am start -W` 拉起界面：MIUI 会拦截普通应用的后台界面弹出，
+                    // shell 不受限；-W 会回显 Status/Error，可据此判断「真的打开了」而不是假成功
+                    "start" -> {
+                        val bits = arg.split(' ', limit = 4)
+                        val id = bits.getOrNull(0) ?: "0"
+                        val comp = String(Base64.decode(bits.getOrNull(1) ?: "", Base64.NO_WRAP), Charsets.UTF_8)
+                        val uri = String(Base64.decode(bits.getOrNull(2) ?: "", Base64.NO_WRAP), Charsets.UTF_8)
+                        val mime = bits.getOrNull(3)?.takeIf { it.isNotBlank() } ?: "*/*"
+                        try {
+                            val cmd = buildString {
+                                append("am start -W")
+                                // comp 为 "-" 时不指定组件：交给系统弹「打开方式」让用户自己选应用
+                                if (comp.isNotEmpty() && comp != "-") append(" -n ").append(sq(comp))
+                                append(" -a android.intent.action.VIEW")
+                                if (uri.isNotEmpty()) append(" -d ").append(sq(uri))
+                                append(" -t ").append(sq(mime))
+                                append(" --grant-read-uri-permission")
+                            }
+                            val p = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
+                            val txt = p.inputStream.bufferedReader().readText()
+                            val code = p.waitFor()
+                            if (code == 0 && !txt.contains("Error")) out.println("ACK $id OK")
+                            else out.println("ACK $id ERR ${b64(txt.take(300).ifBlank { "am start exit $code" })}")
+                        } catch (t: Throwable) {
+                            out.println("ACK $id ERR ${b64(describe(t))}")
+                        }
+                    }
                     "exit" -> break
                     else -> out.println("ERR unknown")
                 }
@@ -119,7 +155,9 @@ object ShellMain {
         override fun getOpPackageName(): String = ShellMain.shellPkg()
         override fun getAttributionTag(): String? = null
         override fun getAttributionSource(): AttributionSource =
-            AttributionSource.Builder(Process.myUid()).setPackageName(ShellMain.shellPkg()).build()
+            if (Build.VERSION.SDK_INT >= 31)
+                AttributionSource.Builder(Process.myUid()).setPackageName(ShellMain.shellPkg()).build()
+            else super.getAttributionSource()
         override fun getApplicationContext(): Context = this
     }
 
@@ -136,6 +174,7 @@ object ShellMain {
         // 替换失败则只能沿用系统 Context（剪贴板读写可能被 appops 拒绝）。
         val m = c.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         try {
+            @Suppress("SoonBlockedPrivateApi") // 仅在 shell 进程（uid 2000）运行，非普通 targetSdk 约束路径
             val f = m.javaClass.getDeclaredField("mContext")
             f.isAccessible = true
             f.set(m, c)
@@ -146,6 +185,9 @@ object ShellMain {
 
     private fun b64(s: String): String =
         Base64.encodeToString(s.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+
+    /** shell 单引号转义：URI 里可能带中文、空格、括号 */
+    private fun sq(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
     /** 回传 "OK <base64内容>" 或 "ERR <base64错误>"，让 App 能区分「空」与「失败」。 */
     private fun clipResponse(): String = try {
@@ -256,6 +298,25 @@ object ShellMain {
         val now = SystemClock.uptimeMillis()
         inject!!.invoke(im, KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0), 0)
         inject!!.invoke(im, KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0), 0)
+    }
+
+    /** 注入一次真实点按（down+40ms+up）。有些系统应用（文件管理器、安装器）会过滤无障碍合成的手势，
+     *  表现为「只有水波纹、点了没反应」；注入真实 MotionEvent 才能像手指一样触发点击。 */
+    private fun injectTap(x: Float, y: Float) {
+        if (inject == null) {
+            val (mgr, m) = resolveInjector()
+            im = mgr; inject = m
+        }
+        val t = SystemClock.uptimeMillis()
+        val down = android.view.MotionEvent.obtain(t, t, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = android.view.MotionEvent.obtain(t, t + 40, android.view.MotionEvent.ACTION_UP, x, y, 0)
+        try {
+            inject!!.invoke(im, down, 0)
+            try { Thread.sleep(40) } catch (_: InterruptedException) {}
+            inject!!.invoke(im, up, 0)
+        } finally {
+            down.recycle(); up.recycle()
+        }
     }
 
     /** 安卓14+ 注入接口迁到 InputManagerGlobal；旧版仍在 InputManager。两者都试，取可用者。 */

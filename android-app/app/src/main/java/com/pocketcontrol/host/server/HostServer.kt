@@ -15,8 +15,41 @@ import java.util.concurrent.CopyOnWriteArrayList
 class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
 
     val clients = CopyOnWriteArrayList<Sock>()
-    private val failCount = ConcurrentHashMap<String, Int>()
-    private val banned = ConcurrentHashMap.newKeySet<String>()
+    private val failState = ConcurrentHashMap<String, FailState>()
+
+    private class FailState {
+        var count = 0
+        var bannedUntil = 0L
+    }
+
+    /** 所有入口（WS 鉴权、/stream、/file、/upload）共用同一套失败计数与临时封禁。
+     *  之前只有 WS 拉黑，HTTP 接口可以无限制试 6 位 PIN。 */
+    private fun pinAllowed(ip: String, pin: String?): Boolean {
+        val st = failState.computeIfAbsent(ip) { FailState() }
+        val now = System.currentTimeMillis()
+        synchronized(st) {
+            if (st.bannedUntil > now) return false
+            if (st.bannedUntil != 0L) { st.bannedUntil = 0L; st.count = 0 }
+            val expected = svc.sessionPin
+            val ok = pin != null && expected.isNotEmpty() &&
+                java.security.MessageDigest.isEqual(
+                    pin.toByteArray(Charsets.UTF_8), expected.toByteArray(Charsets.UTF_8))
+            if (ok) {
+                st.count = 0
+                return true
+            }
+            st.count++
+            if (st.count >= 6) {
+                // 首次封 60s，之后逐次翻倍，最长 10 分钟；避免一次失误永久拉黑同局域网设备
+                val seconds = (60L shl minOf(4, st.count - 6)).coerceAtMost(600L)
+                st.bannedUntil = now + seconds * 1000
+                svc.log("来自 $ip 的 PIN 尝试过多，已临时封禁 ${seconds}s")
+            }
+        }
+        // 拖慢在线猜测：与 WS 鉴权一致
+        try { Thread.sleep(350) } catch (_: Exception) {}
+        return false
+    }
 
     inner class Sock(val hs: NanoHTTPD.IHTTPSession) : WebSocket(hs), VideoSink {
         @Volatile var authed = false
@@ -57,7 +90,15 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
         }
 
         private fun handleAuth(text: String) {
-            if (banned.contains(ip)) { closeSock(); return }
+            val pin = try {
+                val j = org.json.JSONObject(text)
+                if (j.optString("t") == "auth") j.optString("pin") else null
+            } catch (_: Exception) { null }
+            if (!pinAllowed(ip, pin)) {
+                try { send("""{"t":"auth-fail"}""") } catch (_: Exception) {}
+                closeSock()
+                return
+            }
             if (svc.tryAuth(text)) {
                 authed = true
                 clients.add(this)
@@ -65,12 +106,8 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
                 try { send(svc.helloJson()) } catch (_: Exception) {}
                 svc.onClientHello()
                 svc.sendConfigTo(this)
-                failCount.remove(ip)
             } else {
-                val n = (failCount[ip] ?: 0) + 1
-                failCount[ip] = n
                 try { send("""{"t":"auth-fail"}""") } catch (_: Exception) {}
-                if (n >= 6) banned.add(ip)
                 closeSock()
             }
         }
@@ -79,9 +116,14 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
             try { close(WebSocketFrame.CloseCode.NormalClosure, "bye", false) } catch (_: Exception) {}
         }
 
-        /** VideoSink 实现：发送已含类型前缀的帧 */
-        override fun sendFrame(frame: ByteArray) = synchronized(sendLock) {
-            try { send(svc.wrapFrame(frame)) } catch (e: Exception) { noteSendFail(e) }
+        /** VideoSink 实现：发送已含类型前缀的帧。
+         *  加密失败必须跳过本帧（不能发明文，也不能把明文当密文让主控解出花屏）。 */
+        override fun sendFrame(frame: ByteArray): Boolean = synchronized(sendLock) {
+            try {
+                val enc = svc.wrapFrameOrNull(frame) ?: return false
+                send(enc)
+                true
+            } catch (e: Exception) { noteSendFail(e); false }
         }
 
         fun noteSendFail(e: Exception) {
@@ -115,11 +157,13 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
                         NanoHTTPD.Response.Status.OK, "application/javascript; charset=utf-8",
                         svc.assets.open("jmuxer.min.js")
                     ).apply { addHeader("Cache-Control", "max-age=3600") }
+                // 加密回退脚本必须每次取新的：它和 index.html 里的函数调用是一体的，
+                // 缓存住旧版会在升级后出现「页面是新的、加密函数是旧的」→ 派生密钥时抛异常
                 uri == "/crypto-fallback.js" ->
                     newChunkedResponse(
                         NanoHTTPD.Response.Status.OK, "application/javascript; charset=utf-8",
                         svc.assets.open("crypto-fallback.js")
-                    ).apply { addHeader("Cache-Control", "max-age=3600") }
+                    ).apply { addHeader("Cache-Control", "no-store") }
                 uri == "/favicon-192.png" ->
                     newChunkedResponse(
                         NanoHTTPD.Response.Status.OK, "image/png",
@@ -153,12 +197,12 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
     /** 下行流：视频+文本统一走 HTTP chunked，绕开 WS 下行（库在部分安卓环境握手后发送不可达） */
     private fun serveStream(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val pin = session.parameters["pin"]?.firstOrNull() ?: ""
-        if (pin != svc.sessionPin) {
+        if (!pinAllowed(session.remoteIpAddress ?: "unknown", pin)) {
             return newFixedLengthResponse(NanoHTTPD.Response.Status.FORBIDDEN, "text/plain", "bad pin")
         }
         val queue = StreamQueue()
         val sink = object : SessionService.StreamSink {
-            override fun send(type: Int, payload: ByteArray) {
+            override fun send(type: Int, payload: ByteArray, droppable: Boolean) {
                 val l = payload.size
                 val framed = ByteArray(5 + l)
                 framed[0] = type.toByte()
@@ -167,7 +211,7 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
                 framed[3] = (l ushr 8 and 0xff).toByte()
                 framed[4] = (l and 0xff).toByte()
                 System.arraycopy(payload, 0, framed, 5, l)
-                queue.enqueue(framed)
+                queue.enqueue(framed, droppable)
             }
             override fun close() { queue.finish() }
             override fun flushVideo() { queue.dropVideoFrames() }
@@ -176,8 +220,13 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
         // HTTP 响应结束（主控断开/刷新）时注销 sink，否则旧流一直占着「观看者」名额，
         // 日志里会出现 下行流已建立（2） 且编码器无法按无人观看暂停
         queue.onClose = { svc.unregisterStream(sink) }
+        // 拥塞丢帧后立刻要关键帧：否则主控要等固定 2 秒 GOP，期间一直是花屏
+        queue.onNeedKey = { svc.requestKeyFrame() }
         try {
-            svc.cachedCfg()?.let { sink.send(0x01, svc.videoFrameFor(it)) }
+            // 配置包类型必须是 0x03。编码器刚启动时 cachedCfg() 还是 null，
+            // 此时只发关键帧主控也解不出来（没有 SPS/PPS 就无法建解码器），
+            // 必须等配置产出后立刻补发，否则会一直黑屏直到用户手动重连。
+            svc.sendConfigWhenReady(sink)
             svc.requestKeyFrame()
         } catch (_: Exception) {}
         return newChunkedResponse(NanoHTTPD.Response.Status.OK, "application/octet-stream", queue)
@@ -189,9 +238,9 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
      *   skip=N：跳过前 N 个完整 256KB 明文块（主控暂停后继续用，密文块与明文块一一对应）。 */
     private fun serveFileDownload(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val pin = session.parameters["pin"]?.firstOrNull() ?: ""
-        if (pin != svc.sessionPin)
-            return newFixedLengthResponse(NanoHTTPD.Response.Status.FORBIDDEN, "text/plain", "bad pin")
         val path = session.parameters["path"]?.firstOrNull() ?: ""
+        if (!pinAllowed(session.remoteIpAddress ?: "unknown", pin))
+            return newFixedLengthResponse(NanoHTTPD.Response.Status.FORBIDDEN, "text/plain", "bad pin")
         val f = svc.fileForDownload(path)
             ?: return newFixedLengthResponse(NanoHTTPD.Response.Status.NOT_FOUND, "text/plain", "no file")
         val skip = session.parameters["skip"]?.firstOrNull()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
@@ -212,7 +261,7 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
      *  独立连接，触控指令仍走原 WS，互不排队。结果 JSON 加密后返回。 */
     private fun serveUpload(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val pin = session.parameters["pin"]?.firstOrNull() ?: ""
-        if (pin != svc.sessionPin)
+        if (!pinAllowed(session.remoteIpAddress ?: "unknown", pin))
             return newFixedLengthResponse(NanoHTTPD.Response.Status.FORBIDDEN, "text/plain", "bad pin")
         if (session.method != NanoHTTPD.Method.POST)
             return newFixedLengthResponse(NanoHTTPD.Response.Status.METHOD_NOT_ALLOWED, "text/plain", "POST only")
@@ -222,6 +271,9 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
         val total = session.headers["content-length"]?.toLongOrNull() ?: -1L
         if (total < 0)
             return newFixedLengthResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "text/plain", "need content-length")
+        // 声明的原始文件大小（非 body 密文长度）：落盘后逐字节核对，防止截断/多写。
+        // 旧网页不带该参数时为 null，保持兼容，不做强制校验。
+        val expectedSize = session.parameters["size"]?.firstOrNull()?.toLongOrNull()?.takeIf { it >= 0 }
         // enc=0：主控关掉了「传输加密」，body 只有长度前缀没有密文，回执也是明文 JSON
         val plain = session.parameters["enc"]?.firstOrNull() == "0"
         val uid = session.parameters["uid"]?.firstOrNull()
@@ -229,17 +281,22 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
         val part = session.parameters["part"]?.firstOrNull()?.toIntOrNull()
         val parts = session.parameters["parts"]?.firstOrNull()?.toIntOrNull()
         val size = session.parameters["size"]?.firstOrNull()?.toLongOrNull()
+        val end = session.parameters["end"]?.firstOrNull()?.toLongOrNull()
         svc.beginTransfer()
         val result = try {
             if (uid != null && off != null && part != null && parts != null && size != null)
-                svc.receiveHttpUploadPart(uid, name, dest, rel, size, off, part, parts, total, session.inputStream, plain)
+                svc.receiveHttpUploadPart(uid, name, dest, rel, size, off, end, part, parts, total, session.inputStream, plain)
             else
-                svc.receiveHttpUpload(name, dest, rel, total, session.inputStream, plain)
+                svc.receiveHttpUpload(name, dest, rel, total, expectedSize, session.inputStream, plain)
         } finally {
             svc.endTransfer()
         }
         val bytes = result.toByteArray(Charsets.UTF_8)
-        val body = if (plain) bytes else svc.wrapFrame(bytes)
+        // 加密失败时不能把明文回执当成密文返回：主控解密失败后只会显示「网络错误」，
+        // 这里直接返回 500，让用户看到明确的失败而不是无限重试。
+        val body = if (plain) bytes else svc.wrapFrameOrNull(bytes)
+            ?: return newFixedLengthResponse(NanoHTTPD.Response.Status.INTERNAL_ERROR,
+                "text/plain", "encrypt failed")
         return newFixedLengthResponse(
             NanoHTTPD.Response.Status.OK, "application/octet-stream",
             java.io.ByteArrayInputStream(body), body.size.toLong()
@@ -291,7 +348,8 @@ private class FramedCipherInputStream(
         if (n < buf.size) eof = true
         leftChunks--
         val chunk = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
-        val enc = if (plainMode) chunk else svc.wrapFrame(chunk)
+        val enc = if (plainMode) chunk else (svc.wrapFrameOrNull(chunk)
+            ?: throw IOException("encrypt failed"))
         val frame = ByteArray(4 + enc.size)
         frame[0] = (enc.size ushr 24 and 0xff).toByte()
         frame[1] = (enc.size ushr 16 and 0xff).toByte()
@@ -334,35 +392,70 @@ private class FramedCipherInputStream(
  *  积压策略：丢最旧的视频帧而不是结束流。结束流会让主控看门狗把整条连接判死，
  *  形成「掉线→重连→再掉线」的循环；丢几帧画面只会短暂花屏，立刻被关键帧恢复。 */
 private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream() {
-    private val q = ArrayDeque<ByteArray>()
+    private class Item(val data: ByteArray, val droppable: Boolean)
+    private val q = ArrayDeque<Item>()
     private val lock = Object()
     @Volatile private var closed = false
     private var cur: ByteArray? = null
     private var pos = 0
     var onClose: (() -> Unit)? = null
+    /** 丢过帧后需要立刻要一个关键帧，否则主控只能一直看残缺画面 */
+    var onNeedKey: (() -> Unit)? = null
+    // 丢过普通帧后，参考链已经断了：在拿到关键帧之前不再下发 P 帧，否则主控满屏花屏
+    private var skipUntilKey = false
+    private var lastKeyReqAt = 0L
+    // 主控还没开始读（刚连上、正在派生密钥）时不要启用「等关键帧」：那只会让起播更慢
+    private var readAny = false
 
     /** 传输开始/结束时清掉积压的旧视频帧：不清的话网络恢复后旧帧一股脑涌到主控，
      *  画面会落后好几秒（「传完文件画面卡半天」的根因）。文本帧（回执/心跳）保留。 */
     fun dropVideoFrames() {
         synchronized(lock) {
             val it = q.iterator()
-            while (it.hasNext()) { if (it.next()[0] != 0x10.toByte()) it.remove() }
+            // 只丢「可丢弃」的非关键帧视频；关键帧、配置、文本回执、文件块都必须保留
+            while (it.hasNext()) { if (it.next().droppable) it.remove() }
+            skipUntilKey = true
+            requestKeyLocked()
         }
     }
 
-    fun enqueue(b: ByteArray) {
+    private fun requestKeyLocked() {
+        val now = System.currentTimeMillis()
+        if (now - lastKeyReqAt < 300) return
+        lastKeyReqAt = now
+        try { onNeedKey?.invoke() } catch (_: Exception) {}
+    }
+
+    fun enqueue(b: ByteArray, droppable: Boolean = false) {
         synchronized(lock) {
             if (closed) throw java.io.IOException("stream closed")
+            // 类型前缀在帧首：0x01 视频帧（可丢=P 帧）、0x03 配置、0x10 文本、0x02 文件块
+            val isVideo = b.isNotEmpty() && b[0] == 0x01.toByte()
+            val isKey = isVideo && !droppable
+            if (isKey) skipUntilKey = false
+            // 缺参考帧的 P 帧一律不送：送过去只会让主控花屏，等关键帧到来再恢复
+            if (skipUntilKey && isVideo && droppable) return
             if (q.size >= capacity) {
-                // 文本帧（0x10：心跳回执/文件回执）绝不丢；从队头找最旧的视频帧丢弃
-                val it = q.iterator()
+                // 拥塞时只从最旧的一端丢「可丢弃」的普通视频帧。
+                // 关键帧绝不能丢：主控拿不到 IDR 就再也解不出画面（永久黑屏且无法自愈）。
                 var dropped = false
-                while (it.hasNext()) {
-                    if (it.next()[0] != 0x10.toByte()) { it.remove(); dropped = true; break }
+                val it = q.iterator()
+                while (q.size >= capacity && it.hasNext()) {
+                    if (it.next().droppable) { it.remove(); dropped = true }
                 }
-                if (!dropped) { finishLocked(); throw java.io.IOException("stream backlog") }
+                if (dropped) {
+                    if (readAny) {
+                        skipUntilKey = true
+                        requestKeyLocked()
+                    }
+                }
+                // 仍然满说明积压的都是必须送达的消息。绝不能在这里等待：
+                // 本方法由编码线程调用，一旦阻塞，视频编码与触控回执会一起卡住，
+                // 用户感知就是「整个软件卡死」。超过硬上限只可能是客户端已停止读取，
+                // 此时断流让主控重连，比拖死编码线程更安全。
+                if (q.size >= capacity * 8) throw java.io.IOException("stream backlog")
             }
-            q.addLast(b)
+            q.addLast(Item(b, droppable))
             lock.notifyAll()
         }
     }
@@ -386,7 +479,8 @@ private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream(
                     try { lock.wait() } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return null }
                 }
                 if (q.isEmpty()) { cur = null; return null }
-                cur = q.removeFirst(); pos = 0
+                cur = q.removeFirst().data; pos = 0; readAny = true
+                lock.notifyAll()   // 唤醒因可靠消息积压而等待的写入线程
             }
         }
     }

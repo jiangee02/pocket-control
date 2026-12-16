@@ -1,12 +1,9 @@
 /*
- * 端到端自检：① 加密互操作（模拟 Kotlin Crypt.kt 的 Node crypto ↔ 主控网页的 WebCrypto 逻辑）
- *            ② relay.js 中继管道（文本 pipe 包装 + 二进制透传，双向）
+ * 端到端自检：加密互操作（模拟 Kotlin Crypt.kt 的 Node crypto ↔ 主控网页的 WebCrypto 逻辑）
  * 运行：node e2e/test-protocol.js
  */
 "use strict";
-const { spawn } = require("child_process");
 const crypto = require("crypto");
-const path = require("path");
 
 let failures = 0;
 function assert(cond, msg) {
@@ -99,67 +96,9 @@ async function cryptoTests() {
   assert(threw, "错误 PIN 被 GCM 认证拒绝");
 }
 
-/* ---------- relay.js 管道测试 ---------- */
-function relayTests() {
-  return new Promise((resolve) => {
-    const relay = spawn("node", [path.join(__dirname, "..", "relay-server", "relay.js")],
-      { env: { ...process.env, PORT: "8788" }, stdio: ["ignore", "pipe", "pipe"] });
-    let out = "";
-    relay.stdout.on("data", d => out += d);
-    relay.stderr.on("data", d => out += d);
-
-    setTimeout(() => {
-      const WebSocket = require(path.join(__dirname, "..", "relay-server", "node_modules", "ws"));
-      const host = new WebSocket("ws://127.0.0.1:8788/host");
-      let roomId = "";
-      let client = null;
-
-      host.on("open", () => host.send(JSON.stringify({ t: "relay-auth", role: "host", secret: "0123456789abcdef0123456789abcdef" })));
-      host.on("message", (data, isBinary) => {
-        const s = data.toString();
-        let j; try { j = JSON.parse(s); } catch (e) { return; }
-        if (j.t === "relay-room") {
-          roomId = j.room;
-          assert(/^[A-Z2-9]{6}$/.test(roomId), "中继分配房间号: " + roomId);
-          client = new WebSocket("ws://127.0.0.1:8788/client?room=" + roomId);
-          let gotHello = null, gotBin = null;
-          client.on("message", (d2, isBin2) => {
-            if (isBin2) gotBin = d2;
-            else if (!gotHello) gotHello = d2.toString();
-          });
-          client.on("open", () => {
-            client.send(JSON.stringify({ t: "auth", pin: "123456" }));
-            client.send(Buffer.from([2, 1, 2, 3, 4, 5]));
-          });
-          setTimeout(() => {
-            assert(gotHello === JSON.stringify({ t: "hello", w: 720, h: 1600 }), "主控文本原样透传到客户端");
-            assert(gotBin && gotBin.equals(Buffer.from([1, 9, 9, 9])), "主控二进制原样透传到客户端");
-            relay.kill();
-            assert(out.includes("created"), "中继日志正常: " + out.split("\n")[0]);
-            resolve();
-          }, 600);
-        } else if (j.t === "relay-join") {
-          host.send(JSON.stringify({ t: "hello", w: 720, h: 1600 }));
-          host.send(Buffer.from([1, 9, 9, 9]));
-        } else if (j.t === "pipe") {
-          assert(j.data === JSON.stringify({ t: "auth", pin: "123456" }), "主控收到 pipe 包装的客户端文本");
-        }
-      });
-      host.on("message", (data, isBinary) => {
-        if (isBinary) assert(data.equals(Buffer.from([2, 1, 2, 3, 4, 5])), "客户端二进制原样透传到主控");
-      });
-      setTimeout(() => { try { relay.kill(); } catch (e) {} resolve(); }, 4000);
-    }, 700);
-
-    relay.on("exit", () => {});
-  });
-}
-
 (async () => {
-  console.log("== ① 加密互操作 ==");
+  console.log("== 加密互操作 ==");
   await cryptoTests();
-  console.log("== ② relay.js 管道 ==");
-  await relayTests();
   console.log(failures === 0 ? "\n全部通过 ✔" : `\n${failures} 项失败 ✘`);
   process.exit(failures === 0 ? 0 : 1);
 })();

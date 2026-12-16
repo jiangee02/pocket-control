@@ -11,7 +11,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { WebSocketServer } = require(path.join(__dirname, "..", "relay-server", "node_modules", "ws"));
+const { WebSocketServer } = require("ws");
 
 const PORT = 9390;
 const PIN = "123456";
@@ -152,10 +152,10 @@ function streamSend(type, payload) {
   for (const s of streams) writeStream(s, type, payload);
 }
 function sendConfigTo(s) {
-  if (cfgNalu) writeStream(s, 0x01, wrapBin(Buffer.concat([Buffer.from([3]), cfgNalu])));
+  if (cfgNalu) writeStream(s, 0x03, wrapBin(Buffer.concat([Buffer.from([3]), cfgNalu])));
 }
 function sendConfig() {
-  if (cfgNalu) streamSend(0x01, wrapBin(Buffer.concat([Buffer.from([3]), cfgNalu])));
+  if (cfgNalu) streamSend(0x03, wrapBin(Buffer.concat([Buffer.from([3]), cfgNalu])));
 }
 function sendFrame(s, h264) {
   s.pts = (s.pts || 0) + 33;
@@ -356,7 +356,13 @@ wss.on("connection", (ws) => {
       }
     }
     else if (j.t === "text") console.log("  → 文字:", j.s);
-    else if (j.t === "clip-get") broadcastText(JSON.stringify({ t: "clip", s: "手机剪贴板示例内容" }));
+    else if (j.t === "clip-get") {
+      if (process.env.MOCK_CLIP_RESTRICTED === "1") {
+        broadcastText(JSON.stringify({ t: "clip", s: "", e: "Android 限制后台读取，请点通知「同步手机剪贴板」后再试", restricted: true, needAction: true, peek: !!j.peek }));
+      } else {
+        broadcastText(JSON.stringify({ t: "clip", s: "手机剪贴板示例内容", peek: !!j.peek }));
+      }
+    }
     else if (j.t === "clip-set") broadcastText(JSON.stringify({ t: "clip-ok" }));
     else if (j.t === "fs-list") {
       const p = j.path || "/sdcard";
