@@ -50,6 +50,9 @@ class RcAccessibilityService : AccessibilityService() {
         /** 判定「点按」的容差：位移像素与按压时长（超过就按拖动处理） */
         private const val TAP_SLOP = 14.0
         private const val TAP_MAX_MS = 400L
+        /** 攒住的按下最多等这么久就必须真正下发：再久系统就不知道有手指按着，
+         *  松手时才一次性发 down+up，长按永远触发不了。要明显小于系统长按阈值（500ms）。 */
+        private const val TAP_HOLD_MS = 200L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -347,6 +350,7 @@ class RcAccessibilityService : AccessibilityService() {
                     if (strokes.containsKey(p)) return@post
                     pendingTap = command
                     pendingTapAt = SystemClock.elapsedRealtime()
+                    scheduleTapHold()
                 }
                 "move" -> {
                     val pt = pendingTap
@@ -359,6 +363,7 @@ class RcAccessibilityService : AccessibilityService() {
                     drainTouches()
                 }
                 else -> {   // up
+                    cancelTapHold()
                     val pt = pendingTap
                     if (pt != null && pt.pointer == p) {
                         pendingTap = null
@@ -380,12 +385,30 @@ class RcAccessibilityService : AccessibilityService() {
 
     private var pendingTap: TouchCommand? = null
     private var pendingTapAt = 0L
+    private var tapHoldTimer: Runnable? = null
+
+    /** 攒住的按下超过 TAP_HOLD_MS 还没松手，立刻真正下发，让系统开始计长按 */
+    private fun scheduleTapHold() {
+        tapHoldTimer?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            tapHoldTimer = null
+            if (pendingTap != null) flushPendingTap()
+        }
+        tapHoldTimer = r
+        handler.postDelayed(r, TAP_HOLD_MS)
+    }
+
+    private fun cancelTapHold() {
+        tapHoldTimer?.let { handler.removeCallbacks(it) }
+        tapHoldTimer = null
+    }
 
     private fun dist(a: PointF, b: PointF): Double =
         Math.hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble())
 
     /** 攒住的按下不是点按（拖动/多指）：补发按下，交回无障碍手势链路 */
     private fun flushPendingTap() {
+        cancelTapHold()
         val c = pendingTap ?: return
         pendingTap = null
         enqueueTouch(c)
@@ -412,6 +435,7 @@ class RcAccessibilityService : AccessibilityService() {
 
     fun resetTouches() {
         handler.post {
+            cancelTapHold()
             pendingTap = null
             touchQueue.clear()
             pendingScroll = 0

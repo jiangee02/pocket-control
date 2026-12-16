@@ -34,8 +34,48 @@ class ScreenEncoder(
     @Volatile private var paused = false
     // 文件传输期间临时压低码率给传输让路（分辨率不变），传输结束恢复
     @Volatile private var transferMode = false
-    /** 自动调档的码率系数（0.4~1.0）：只改码率，绝不重建编码器（重建会让主控黑屏一下） */
-    @Volatile private var autoScale = 1f
+    /** 自动调档的码率系数（0.8~1.0）：只改码率，绝不重建编码器（重建会让主控黑屏一下）。
+     *  下限抬到 0.8：再往下压画质明显变糊，主控端还有「只画最新帧」兜底，没必要牺牲清晰度。 */
+    /** 令牌桶：静止时省下来的额度存起来，滑动/场景切换时借出去用。
+     *  容量 3 秒预算、最多透支 1 秒；长期平均仍受档位约束，只是允许短时借用。 */
+    private var tokens = 0L
+    private val tokensCapMs = 3_000L
+    /** 瞬时倍率（0.85~1.6）：余额越多给编码器的目标越高（动态画面更清楚）。
+     *  透支后只轻微回收到 85%，不做 0.6 那种重罚——重罚正好让「滑久了更糊」。 */
+    @Volatile private var boost = 1f
+    /** 最近一秒实际输出的码流字节数（含 IDR），用于令牌结算 */
+    private var outBytes = 0L
+    /** 实际输出码率（bps，每秒统计一次） */
+    @Volatile var outputBps = 0
+
+    /**
+     * 每秒结算一次：先按档位补令牌（静止时输出远低于档位，桶会攒满），
+     * 再按余额决定下一段的瞬时目标码率。
+     * 滑动时输出大、令牌快速消耗 → 倍率逐级回落；滑完静止后又攒满，下次继续借。
+     * 这样「滑动」和「静止」共用同一份平均码率，不从总量上突破限制。
+     */
+    private fun settleBudget(elapsedMs: Long) {
+        val budgetBytes = params(preset) / 8L
+        val capBytes = budgetBytes * tokensCapMs / 1000L
+        tokens = minOf(capBytes, tokens + budgetBytes * elapsedMs.coerceAtLeast(1L) / 1000L)
+        val floor = -budgetBytes
+        if (tokens < floor) tokens = floor
+        val ratio = if (capBytes > 0) tokens.toFloat() / capBytes else 0f
+        // 峰值上限按档位：流畅 2.0（绝对量小，可以激进借）、均衡 1.8、高清 1.4（再高单帧太大，反而卡队列）
+        val cap = tier(preset).maxBoost
+        val next = when {
+            ratio >= 0.9f -> cap
+            ratio >= 0.5f -> 1f + (cap - 1f) * 0.55f
+            ratio >= 0.15f -> 1f + (cap - 1f) * 0.2f
+            ratio >= 0f -> 1.0f
+            else -> 0.85f
+        }
+        if (next != boost) {
+            boost = next
+            applyBitrate()
+        }
+    }
+
     /** 编码器内部异常信息：非空表示需要重建编码器而不是退出线程 */
     private var codecError: String? = null
 
@@ -85,20 +125,39 @@ class ScreenEncoder(
         }
     }
 
-    /** 码率回到 2.0.24 的实测量级（当时就是按「别把链路撑爆」定的）：高清 8M、原画 12M。 */
-    private fun params(p: String): Int = when (p) {
-        "low" -> 3_000_000
-        "high" -> 8_000_000
-        "orig" -> 12_000_000
-        else -> 5_000_000
+    /** 三档定位不同：流畅优先不卡、均衡平衡、高清优先平稳不花。
+     *  所以除了码率，profile / slice / GOP / intra refresh / 峰值倍率都按档位分开。 */
+    private data class Tier(
+        val bitrate: Int,
+        val shortSide: Int,
+        val profile: Int,
+        val slices: Int,
+        val gopSec: Int,
+        val intraRefreshSec: Int,
+        val maxBoost: Float
+    )
+
+    private fun tier(p: String): Tier = when (p) {
+        // 流畅：Baseline + 不切 slice，省下的开销全给帧率稳定；糊是预期内的，但不能卡
+        "low" -> Tier(1_000_000, 480, AVC_PROFILE_BASELINE, 1, 4, 1, 2.0f)
+        // 高清：靠 intra refresh 摊平 IDR 才敢上 4.5M。旧系统没有这个能力，
+        // 大 IDR 会撞上发送队列的积压判决、反而更容易花屏，所以回落 3.5M + 4 秒 GOP。
+        "high" -> if (Build.VERSION.SDK_INT >= 31)
+            Tier(4_500_000, 1080, AVC_PROFILE_HIGH, 4, 4, 2, 1.4f)
+        else
+            Tier(3_500_000, 1080, AVC_PROFILE_HIGH, 4, 4, 0, 1.4f)
+        // 均衡：主力档，2M + 2 条 slice，滑动时允许借到 1.8 倍
+        else -> Tier(2_000_000, 720, AVC_PROFILE_HIGH, 2, 4, 1, 1.8f)
     }
 
+    /** 目标码率：VBR 平均值，静止画面几乎不占 */
+    private fun params(p: String): Int = tier(p).bitrate
+
     private fun scale(real: Size, p: String): Pair<Int, Int> {
-        if (p == "orig") return even(real.width) to even(real.height)
-        // 短边定分辨率（竖屏时短边=宽）：流畅 480 / 均衡 720 / 高清 1080，原画才是原生。
+        // 短边定分辨率（竖屏时短边=宽）：流畅 480 / 均衡 720 / 高清 1080。
         // 2.0.24 的实测档位：高清压到 1080 编码器压力最小，也最不容易掉帧。
         val short = minOf(real.width, real.height)
-        val target = when (p) { "low" -> 480; "mid" -> 720; else -> 1080 }
+        val target = tier(p).shortSide
         val s = (target.toFloat() / short).coerceAtMost(1f)
         fun sc(v: Int) = even((v * s).toInt())
         return sc(real.width).coerceAtLeast(160) to sc(real.height).coerceAtLeast(160)
@@ -180,15 +239,20 @@ class ScreenEncoder(
                             fpsCount++
                         }
                         val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                        if (!isCfg) { outBytes += b.size; tokens -= b.size }
                         try { onVideo(b, if (isCfg) -1L else info.presentationTimeUs, isCfg || isKey) } catch (_: Exception) {}
                     }
                     c.releaseOutputBuffer(idx, false)
                 }
                 val now = System.nanoTime()
                 if (now - fpsAt >= 1_000_000_000L) {
+                    val elapsedMs = (now - fpsAt) / 1_000_000L
                     outputFps = (fpsCount * 1_000_000_000L / (now - fpsAt)).toInt()
+                    outputBps = (outBytes * 8_000_000L / elapsedMs.coerceAtLeast(1L)).toInt()
                     fpsCount = 0
+                    outBytes = 0
                     fpsAt = now
+                    settleBudget(elapsedMs)
                 }
             }
             stopEncoder()
@@ -270,18 +334,17 @@ class ScreenEncoder(
     private fun startEncoderWith(w: Int, h: Int, tuned: Boolean) {
         val fps = 60
         val bitrate = params(preset)
-        val startBitrate = ((if (transferMode) minOf(bitrate, TRANSFER_BITRATE) else bitrate) * autoScale)
+        val startBitrate = ((if (transferMode) minOf(bitrate, TRANSFER_BITRATE) else bitrate) * boost)
             .toInt().coerceAtLeast(400_000)
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, startBitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            // 关键帧间隔 4 秒：IDR 一帧的字节量是 P 帧的十几倍，2 秒一次会让主控看到的
-            // 瞬时码率周期性地飙到 2 万 kbps 以上（看起来像「码率乱跳」），也更容易把
-            // 发送队列顶满而丢帧。丢帧/重连/切档时本来就会立刻请求 IDR，不靠这个周期兜底。
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 4)
+            // 关键帧间隔按档位（统一 4 秒，靠 intra refresh 兜细节）：丢帧/花屏后不靠周期 IDR 恢复
+            // （发送队列一丢视频段就立刻要关键帧），所以周期放长，把 IDR 那一大帧的预算让给运动画面。
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, tier(preset).gopSec)
             // 浏览器 MSE 对 Baseline/High 都能解；High 在同码率下细节更好（文字更实）
-            setInteger(MediaFormat.KEY_PROFILE, if (tuned) AVC_PROFILE_HIGH else AVC_PROFILE_BASELINE)
+            setInteger(MediaFormat.KEY_PROFILE, if (tuned) tier(preset).profile else AVC_PROFILE_BASELINE)
             if (tuned) {
                 // LATENCY=1 减少编码器内部排队；PRIORITY=0 实时优先
                 setInteger(MediaFormat.KEY_LATENCY, 1)
@@ -289,9 +352,22 @@ class ScreenEncoder(
                 // 告诉编码器「按这个帧率消费」：120Hz 屏幕送帧时，支持的编码器会主动丢帧，
                 // 而不是让输入队列越排越深（不支持的机型会忽略此参数）。
                 setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-                // 显式变码率：静止画面几乎不占带宽（默认多为 CBR，静止也按满码率发，
-                // 会一直挤占 Wi-Fi 导致文件传输掉速后不恢复）。个别机型不支持时随回退去掉。
+                // VBR：静止画面几乎不占码率（CBR 会一直按满码率发，用户看到「静止也满速」），
+                // 动态画面允许临时借码率出细节；长期超预算由 settleBudget 的令牌桶结算。
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                // intra refresh：每 N 秒把整屏逐条刷新一遍，代替周期性的大 IDR。
+                // IDR 一帧顶十几帧，撞上滑动就是「糊一下」；条带刷新把这份开销摊平到每帧。
+                // 需要 Android 12+，编码器不支持会直接忽略（仍由上面的 I 帧间隔兜底）。
+                val intraSec = tier(preset).intraRefreshSec
+                if (Build.VERSION.SDK_INT >= 31 && intraSec > 0) {
+                    try { setInteger(MediaFormat.KEY_INTRA_REFRESH_PERIOD, fps * intraSec) } catch (_: Throwable) {}
+                }
+                // 每帧切成多条 slice：真丢包/丢帧时只花一条带，不会整屏花；流畅档不切（省开销）。
+                // "max-slice-count" 是编码器的事实标准键，不支持的机型会直接忽略。
+                val slices = tier(preset).slices
+                if (slices > 1) {
+                    try { setInteger("max-slice-count", slices) } catch (_: Throwable) {}
+                }
             }
         }
         val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -348,7 +424,7 @@ class ScreenEncoder(
         val c = codec ?: return
         val bitrate = params(preset)
         val base = if (transferMode) minOf(bitrate, TRANSFER_BITRATE) else bitrate
-        val target = (base * autoScale).toInt().coerceAtLeast(400_000)
+        val target = (base * boost).toInt().coerceAtLeast(400_000)
         try {
             c.setParameters(android.os.Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target)
@@ -356,12 +432,6 @@ class ScreenEncoder(
         } catch (_: Exception) {}
     }
 
-    /** 编码跟不上时只降码率、不重建编码器：重建会换 Surface/分辨率，主控必然黑一下。
-     *  0.4~1.0 的缩放系数，分辨率保持不变。 */
-    fun setAutoScale(f: Float) {
-        autoScale = f.coerceIn(0.4f, 1f)
-        applyBitrate()
-    }
 
     /** 无主控观看时暂停编码省电：摘掉 VirtualDisplay 的 Surface（不 release，安卓14+ 允许复用），
      *  恢复时重新挂回并请求关键帧。 */

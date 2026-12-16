@@ -25,9 +25,13 @@ object Pref {
         get() = sp.getInt("port", 9371)
         set(v) = sp.edit().putInt("port", v).apply()
 
-    /** 画质: low / mid / high / orig（默认均衡：原生高分辨率屏走 720p/4M，优先跟手；可随时切原画） */
+    /** 画质: low / mid / high（默认均衡：原生高分辨率屏走 720p，优先跟手）。
+     *  旧版本存过 orig 的，读出来回退到高清——原画档已移除（码率高时单帧太大，反而更容易花屏）。 */
     var quality: String
-        get() = sp.getString("quality", "mid") ?: "mid"
+        get() {
+            val v = sp.getString("quality", "mid") ?: "mid"
+            return if (v == "low" || v == "mid" || v == "high") v else "high"
+        }
         set(v) = sp.edit().putString("quality", v)
             .putBoolean("qualityChoiceMade", true).apply()
 

@@ -21,8 +21,8 @@ android {
         // 安卓 14+ 禁止 targetSdk>33 的应用读取输入法/无障碍设置（enabled_input_methods 等），
         // 会影响诊断与自动启用无障碍；侧载应用不受商店 targetSdk 限制，故定为 33
         targetSdk = 33
-        versionCode = 300
-        versionName = "3.0.0"
+        versionCode = 312
+        versionName = "3.1.2"
         buildToolsVersion = "35.0.0"
     }
 

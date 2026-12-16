@@ -200,8 +200,12 @@ class HostServer(port: Int, private val svc: SessionService) : NanoWSD(port) {
         if (!pinAllowed(session.remoteIpAddress ?: "unknown", pin)) {
             return newFixedLengthResponse(NanoHTTPD.Response.Status.FORBIDDEN, "text/plain", "bad pin")
         }
-        val queue = StreamQueue()
+        val queue = StreamQueue().also { q -> q.lagBudgetMs = { svc.streamLagBudgetMs() } }
         val sink = object : SessionService.StreamSink {
+            /** 视频帧已在 SessionService 里打好 TLV 头并加密，这里直接入队，不再整帧拷贝 */
+            override fun sendFramed(framed: ByteArray, droppable: Boolean, ptsMs: Long) {
+                queue.enqueue(framed, droppable, ptsMs)
+            }
             override fun send(type: Int, payload: ByteArray, droppable: Boolean) {
                 val l = payload.size
                 val framed = ByteArray(5 + l)
@@ -389,10 +393,18 @@ private class FramedCipherInputStream(
 /** 多写者安全的下行流缓冲，替代 PipedInputStream/PipedOutputStream。
  *  Piped 流会记住「最后一个写线程」，任何短命线程（文件/剪贴板回报）写完即死会触发
  *  「Write end dead」使整条下行流永久关闭（画面卡死但操控仍有效）。队列式无此问题。
- *  积压策略：丢最旧的视频帧而不是结束流。结束流会让主控看门狗把整条连接判死，
- *  形成「掉线→重连→再掉线」的循环；丢几帧画面只会短暂花屏，立刻被关键帧恢复。 */
-private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream() {
-    private class Item(val data: ByteArray, val droppable: Boolean)
+ *  积压策略：按「时间」而不是字节——最旧视频帧离最新帧超过 400ms 就把整段视频丢掉、等新的
+ *  关键帧。按字节算（6MB @ 3.5Mbps = 14 秒）会让主控看十几秒前的画面。 */
+private class StreamQueue(
+    private val capacity: Int = 64,
+    /** 字节兜底：时间戳缺失或 IDR 特别大时仍要有硬上限，防止堆爆内存 */
+    private val maxBytes: Int = 2 * 1024 * 1024
+) : java.io.InputStream() {
+    /** 视频积压的时间预算(ms)：按画质档位动态给（流畅 300 / 均衡 400 / 高清 700），
+     *  高清宁可多等几十毫秒也不丢帧，流畅则优先保实时。 */
+    @Volatile var lagBudgetMs: () -> Long = { 400L }
+    private var bytes = 0
+    private class Item(val data: ByteArray, val droppable: Boolean, val ptsMs: Long, val isVideo: Boolean)
     private val q = ArrayDeque<Item>()
     private val lock = Object()
     @Volatile private var closed = false
@@ -411,12 +423,29 @@ private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream(
      *  画面会落后好几秒（「传完文件画面卡半天」的根因）。文本帧（回执/心跳）保留。 */
     fun dropVideoFrames() {
         synchronized(lock) {
-            val it = q.iterator()
-            // 只丢「可丢弃」的非关键帧视频；关键帧、配置、文本回执、文件块都必须保留
-            while (it.hasNext()) { if (it.next().droppable) it.remove() }
-            skipUntilKey = true
-            requestKeyLocked()
+            if (dropVideoLocked()) {
+                skipUntilKey = true
+                requestKeyLocked()
+            }
         }
+    }
+
+    /** 丢掉队列里所有视频帧（含关键帧）：积压时旧 IDR 也已经过时，留着它只会让主控先看到旧画面。
+     *  配置包、文本回执、文件块一律保留。 */
+    private fun dropVideoLocked(): Boolean {
+        var dropped = false
+        val it = q.iterator()
+        while (it.hasNext()) {
+            val item = it.next()
+            if (item.isVideo) { it.remove(); bytes -= item.data.size; dropped = true }
+        }
+        return dropped
+    }
+
+    /** 队列里最旧视频帧的采集时间：用来判断主控「现在看到的是多少毫秒前」 */
+    private fun firstVideoPtsLocked(): Long {
+        for (item in q) if (item.isVideo && item.ptsMs > 0) return item.ptsMs
+        return 0L
     }
 
     private fun requestKeyLocked() {
@@ -426,7 +455,7 @@ private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream(
         try { onNeedKey?.invoke() } catch (_: Exception) {}
     }
 
-    fun enqueue(b: ByteArray, droppable: Boolean = false) {
+    fun enqueue(b: ByteArray, droppable: Boolean = false, ptsMs: Long = 0L) {
         synchronized(lock) {
             if (closed) throw java.io.IOException("stream closed")
             // 类型前缀在帧首：0x01 视频帧（可丢=P 帧）、0x03 配置、0x10 文本、0x02 文件块
@@ -435,13 +464,24 @@ private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream(
             if (isKey) skipUntilKey = false
             // 缺参考帧的 P 帧一律不送：送过去只会让主控花屏，等关键帧到来再恢复
             if (skipUntilKey && isVideo && droppable) return
-            if (q.size >= capacity) {
+            // 时间预算：最旧视频帧离当前帧超过 400ms，就把整段视频丢掉并要一个新的 IDR。
+            // 只丢中间几帧等于断了参考链（主控会花屏到下一个 IDR），所以干脆整段清空。
+            if (isVideo && ptsMs > 0 && readAny) {
+                val first = firstVideoPtsLocked()
+                if (first > 0 && ptsMs - first > lagBudgetMs() && dropVideoLocked()) {
+                    skipUntilKey = true
+                    requestKeyLocked()
+                    if (droppable) return   // 这一帧的参考帧也被丢了，等 IDR 再接
+                }
+            }
+            if (q.size >= capacity || bytes + b.size > maxBytes) {
                 // 拥塞时只从最旧的一端丢「可丢弃」的普通视频帧。
                 // 关键帧绝不能丢：主控拿不到 IDR 就再也解不出画面（永久黑屏且无法自愈）。
                 var dropped = false
                 val it = q.iterator()
-                while (q.size >= capacity && it.hasNext()) {
-                    if (it.next().droppable) { it.remove(); dropped = true }
+                while ((q.size >= capacity || bytes + b.size > maxBytes) && it.hasNext()) {
+                    val item = it.next()
+                    if (item.droppable) { it.remove(); bytes -= item.data.size; dropped = true }
                 }
                 if (dropped) {
                     if (readAny) {
@@ -455,7 +495,8 @@ private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream(
                 // 此时断流让主控重连，比拖死编码线程更安全。
                 if (q.size >= capacity * 8) throw java.io.IOException("stream backlog")
             }
-            q.addLast(Item(b, droppable))
+            q.addLast(Item(b, droppable, ptsMs, isVideo))
+            bytes += b.size
             lock.notifyAll()
         }
     }
@@ -466,6 +507,7 @@ private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream(
         if (closed) return
         closed = true
         q.clear()
+        bytes = 0
         lock.notifyAll()
         try { onClose?.invoke() } catch (_: Exception) {}
     }
@@ -479,7 +521,9 @@ private class StreamQueue(private val capacity: Int = 64) : java.io.InputStream(
                     try { lock.wait() } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return null }
                 }
                 if (q.isEmpty()) { cur = null; return null }
-                cur = q.removeFirst().data; pos = 0; readAny = true
+                val item = q.removeFirst()
+                bytes -= item.data.size
+                cur = item.data; pos = 0; readAny = true
                 lock.notifyAll()   // 唤醒因可靠消息积压而等待的写入线程
             }
         }

@@ -107,7 +107,9 @@
   #btnFiles{background:#eaf0ff;border-color:#cfdfff;color:var(--brand);}
   #btnEnd{color:var(--err);}
   #btnWin{background:transparent;border-color:transparent;color:var(--dim);}
-  @media (hover:hover){#btnWin:hover{color:var(--fg);background:#eef3fa;}}
+  #btnShot{background:transparent;border-color:transparent;color:var(--dim);}
+  @media (hover:hover){#btnWin:hover{color:var(--fg);background:#eef3fa;}
+    #btnShot:hover{color:var(--fg);background:#eef3fa;}}
 
   /* ---------- 画面 ---------- */
   #stage{position:absolute;inset:calc(52px + env(safe-area-inset-top,0px)) 0 calc(62px + env(safe-area-inset-bottom,0px)) 0;
@@ -115,6 +117,9 @@
   #video{width:100%;height:100%;object-fit:contain;background:#0a0f16;touch-action:none;pointer-events:none;
     -webkit-user-drag:none;user-drag:none;}
   #video::-webkit-media-controls,#video::-webkit-media-controls-enclosure,#video::-webkit-media-controls-overlay-enclosure{display:none!important;}
+  /* WebCodecs 解码画布：与 video 完全重合，只画最新一帧（默认隐藏，MSE 回退时不占位） */
+  #vcanvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#0a0f16;
+    touch-action:none;pointer-events:none;display:none;}
   /* 独立窗口入口：桌面端把画面放进一个手机比例的新窗口，窗口可自由拖动缩放；手机主控不需要 */
   #btnWin{display:none;}
   /* 透明触控层盖在 video 上：拦截鼠标 hover，避免 Edge 弹出「画中画/增强/翻译音频」工具栏遮挡画面 */
@@ -306,6 +311,7 @@
   #fsPath{width:100%;margin-top:9px;padding:7px 10px;background:#f7f9fd;border:1px solid var(--line);
     border-radius:8px;font-family:var(--mono);font-size:11px;color:var(--dim);
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left;}
+  #fsPath:not(:read-only){color:var(--fg);cursor:text;}
   #fsSelBar{display:none;margin-top:9px;padding:8px;gap:6px;align-items:center;flex-wrap:wrap;
     background:#eff4ff;border:1px solid #cfdfff;border-radius:10px;}
   #fsSelBar button{height:28px;padding:0 10px;font-size:11.5px;border-radius:8px;background:#fff;border-color:#cfdfff;color:var(--brand);}
@@ -479,6 +485,9 @@
     #btnWin{width:30px;padding:0;}
     #btnWin svg.ic{display:inline-block;}
     #btnWin .lbl{display:none;}
+    #btnShot{width:30px;padding:0;}
+    #btnShot svg.ic{display:inline-block;}
+    #btnShot .lbl{display:none;}
   }
   @media (max-width:380px){
     #filePanel header,#taskPanel header{padding:12px;}
@@ -525,11 +534,11 @@
   <select id="qualitySel" title="画质（与被控端同步）" disabled>
     <option value="low">流畅</option>
     <option value="mid">均衡</option>
-    <option value="high">高清</option>
-    <option value="orig" selected>原画</option>
+    <option value="high" selected>高清</option>
   </select>
   <div id="topBtns">
     <button id="btnWin" title="在新窗口打开：按手机比例显示，窗口可自由拖动缩放"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="15" rx="2"/><path d="M3 9h18"/></svg><span class="lbl">独立窗口</span></button>
+    <button id="btnShot" title="截图：把当前画面保存为 PNG"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h2.2l1.2-2h8.2l1.2 2h2.2A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/><circle cx="12" cy="13" r="3.4"/></svg><span class="lbl">截图</span></button>
     <button id="btnFiles" title="文件传输"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="lbl">文件</span></button>
     <button id="btnEnd" class="danger" title="结束被控端会话"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.4 6.4a7.5 7.5 0 1 0 11.2 0"/></svg><span class="lbl">结束</span></button>
   </div>
@@ -537,6 +546,7 @@
 
 <div id="stage">
   <video id="video" playsinline muted autoplay disablepictureinpicture controlslist="nodownload nofullscreen noremoteplayback noplaybackrate"></video>
+  <canvas id="vcanvas"></canvas>
   <canvas id="freeze"></canvas>
   <div id="touch"></div>
   <div id="switching">正在切换清晰度…</div>
@@ -611,7 +621,8 @@
         <button id="fsMultiBtn">多选</button>
         <button id="fsShareClear" style="display:none">清空</button>
       </div>
-      <div id="fsPath">/sdcard</div>
+      <input id="fsPath" type="text" value="/sdcard" spellcheck="false" autocomplete="off"
+        autocapitalize="off" enterkeyhint="go" aria-label="路径（可编辑，回车进入）">
       <div id="fsSelBar">
         <button id="fsDlSel">下载所选</button>
         <button id="fsSelAll">全选</button>
@@ -683,15 +694,18 @@ let reconnectWhenVisible = false;   // 断线时页面在后台：不空转，�
 let bytesAcc = 0, lastBytesT = performance.now(), bpsAvg = 0;
 let rawMsg = 0, decFail = 0, videoBytesTotal = 0;
 let videoMseErrors = 0, lastMseError = '', videoFeedFrames = 0, videoCfgFrames = 0, vidDropUntilIdr = false, vidWaitIdr = 0;
+/** 丢弃计数：只用于 ?diag=1 自检，不参与播放逻辑 */
+let vidDropped = 0;
+/** 只有 URL 带 ?diag=1 才在顶栏显示缓冲/丢帧，平时完全不影响界面 */
+const DIAG = /[?&]diag=1/.test(location.search);
 let sampleCv = null, blackAt = 0, blackNotified = false, lastSampleAt = 0;
 let streamRaw = 0, streamAbort = null, streamGen = 0, streamErr = 0;
 let lastPts = null;           // 上一帧的采集时间戳（ms），用于按真实间隔播放
 let lastCfg = null;           // 上一份 SPS/PPS 配置字节，用于检测分辨率/编码参数变化
-let phoneQuality = 'orig';    // 被控端当前画质（hello / vid-start 同步过来）
+let phoneQuality = 'high';    // 被控端当前画质（hello / vid-start 同步过来）
 const Q_RANK = {low:0, mid:1, high:2, orig:3};
-const Q_NAME = {low:'流畅', mid:'均衡', high:'高清', orig:'原画'};
+const Q_NAME = {low:'流畅', mid:'均衡', high:'高清'};
 let switchTimer = null;       // 切画质提示的兜底超时
-let lastJump = 0;             // 上次硬跳追帧时间戳（冷却用，防 seek 风暴卡死）
 let firstFrameSeen = false;   // 首帧是否已喂入（用于撤掉「画面加载中」提示）
 let screenOff = false;        // 被控端是否息屏（息屏时投屏只有黑屏，触控仍可用）
 let xferPaused = false;       // 文件传输中：被控端暂停下发画面，整屏变灰提示
@@ -699,20 +713,37 @@ let painted = false;          // 是否已真正上屏（rVFC 回调）；play()
 let paintGen = 0, firstFrameAt = 0;
 let lastFrameAt = 0, lastDecoded = 0, lastDecodedAt = 0, recoverAt = 0;   // 画面卡死自动恢复
 let composing = false;
+/* ===== 解码路径：WebCodecs（首选） / MSE+JMuxer（回退） ===== */
+/* WebCodecs 硬件解码不经过 MSE 缓冲，帧到即画；延迟由「只保留最新一帧」保证，
+   不需要任何倍速/seek 追帧。能力探测或解码报错时自动退回 MSE，两条路径互不依赖。 */
+let wc = null;                // {dec, cv, ctx, frame, codec, needCfg, drawing}
+let wcBroken = false;         // 失败一次就永久回退 MSE（本页生命周期内不再尝试）
+let wcShown = false;          // 画布已接管显示（video 隐藏）
+let wcCfg = null;             // 最近一次 SPS/PPS 原始字节（Annex-B）
+let wcCodecStr = '';          // 由 SPS 推出的 avc1.PPCCLL
+let wcDrawCount = 0, wcLastDrawAt = 0;
 let dlParts = [], dlId = -1, dlName = '', dlActive = false;
-/* 下载接收缓冲：收到的分片先进 dlAcc，攒够 1MB 合成一个 Blob 放进 dlParts 并清空。
+/* 下载接收缓冲：先把分片拷进一个 1MB 的定长窗口，装满后整体交给 Blob 换新窗口。
    Blob 由浏览器管理（大文件会被落到磁盘），JS 堆里只留一个 1MB 的临时窗口，
-   否则 1GB 文件会直接在手机上 OOM。 */
-let dlAcc = [], dlAccBytes = 0;
+   否则 1GB 文件会直接在手机上 OOM。用定长 Uint8Array 而不是数组堆小分片：
+   分片多的时候数组元素本身就是开销，拼一次比分多次 push 更省。 */
+let dlAccBuf = null, dlAccLen = 0;
 const DL_FLUSH = 1 << 20;
 function pushDlChunk(u8){
-  dlAcc.push(u8); dlAccBytes += u8.length;
-  if(dlAccBytes >= DL_FLUSH) flushDlAcc();
+  let off = 0;
+  while(off < u8.length){
+    if(!dlAccBuf) dlAccBuf = new Uint8Array(DL_FLUSH);
+    const n = Math.min(DL_FLUSH - dlAccLen, u8.length - off);
+    dlAccBuf.set(u8.subarray(off, off + n), dlAccLen);
+    dlAccLen += n; off += n;
+    if(dlAccLen >= DL_FLUSH) flushDlAcc();
+  }
 }
+function dlReset(){ dlAccBuf = null; dlAccLen = 0; }
 function flushDlAcc(){
-  if(!dlAcc.length) return;
-  dlParts.push(new Blob(dlAcc));
-  dlAcc = []; dlAccBytes = 0;
+  if(!dlAccLen) return;
+  dlParts.push(new Blob([dlAccBuf.subarray(0, dlAccLen)]));
+  dlAccBuf = null; dlAccLen = 0;
 }
 let taskSeq = 0;               // 任务卡片 id 序列
 const tasks = new Map();       // id -> 任务 {kind, state, key, pause?, resume?, cancel?}；state: queued/active/paused/done/failed/cancelled
@@ -727,6 +758,10 @@ const pendingEnds = new Set();   // 已发 file-up-end、还没收到回执的 i
 let upBusy = false, upSeq = 0;
 const pts = new Map();      // pointerId -> last {x,y}
 let lastMoveAt = new Map();  // pointerId -> 上次发送 move 的时间（每根手指独立节流）
+/* move 合批：同一帧内的多次 move 只发最后一次坐标（被控端只按最新位置移动手指）。
+   省掉重复加密/发送，也避免被控端无障碍队列被坐标帧塞满。 */
+const pendingMoves = new Map();   // pointerId -> {x,y}
+let moveRaf = 0;
 let wheelAcc = 0, wheelTimer = null;
 let pingTimer = null, statTimer = null;
 let editRects = [];        // 被控端当前屏幕上输入框的位置（归一化 0..1），点中输入框才弹本机键盘
@@ -742,6 +777,7 @@ let kfTries = 0, lastKfReq = 0, decoderRebuilt = false;   // 首帧不到时的�
 let playRetry = 0;
 function kickVideoPlay(){
   if(!authed) return;
+  if(wcShown) return;   // WebCodecs 路径由画布直接绘制，不需要 video 起播/自动播放权限
   try{ video.muted = true; }catch(e){}
   const p = video.play();
   if(p && p.catch) p.catch(err => {
@@ -757,7 +793,7 @@ function kickVideoPlay(){
 function watchPaint(){
   painted = false;
   const g = ++paintGen;
-  if(!video.requestVideoFrameCallback){ painted = true; return; }
+  if(wcShown || !video.requestVideoFrameCallback){ painted = true; return; }
   const step = ()=>{
     if(g !== paintGen) return;
     video.requestVideoFrameCallback(()=>{
@@ -829,7 +865,8 @@ function queueVideo(fn){
   // 入队只做内存保护：解密本身很快，真正的「跟手」取舍放到解密后按 NAL 类型判断，
   // 这样关键帧永远不会被丢掉（关键帧一丢，积压时画面就再也恢复不了）。
   if(vidPending >= 12){
-    if(firstFrameSeen) vidDropUntilIdr = true;   // 首帧前不设等待，起播不能被拖慢
+    if(firstFrameSeen){ vidDropUntilIdr = true; }   // 首帧前不设等待，起播不能被拖慢
+    vidDropped++;
     const now = performance.now();
     if(now - dropReqAt > 700 && authed){ dropReqAt = now; try{ send({t:'kf'}); }catch(_){} }
     return;
@@ -985,15 +1022,18 @@ function sendBinary(u8){
 }
 function resetLinkUi(){
   $('stLat').textContent = '— ms'; $('stEnc').textContent = '—'; $('stBps').textContent = '— kbps'; $('stRes').textContent = ''; bpsAvg = 0;
+  vidDropUntilIdr = false; vidWaitIdr = 0; vidDropped = 0;
   $('qualitySel').disabled = true;
   editRects = [];   // 断开后旧的输入框位置作废
   clearTimeout(kbHideTimer);
   imeOnHost = false; imeH = 0; syncKbBandTimer();
   if($('kbBand')) $('kbBand').style.display = 'none';
   paintGen++; painted = false;   // 让上一条上屏检测链失效
+  // 解码器作废、但画布上的最后一帧保留（重连期间画面不该变黑）；配置要重新等下发的新的
+  wcReset(); wcCfg = null; wcCodecStr = ''; wcDrawCount = 0; wcLastDrawAt = 0;
   // 下载缓冲同样要清：会话中途断开时 dlParts 里可能压着上 MB 的 Blob，
   // 不释放会一直留到下一次下载，且 dlActive 残留会让新会话的 file-end 走错分支
-  dlParts = []; dlAcc = []; dlAccBytes = 0; dlId = -1; dlActive = false;
+  dlParts = []; dlReset(); dlId = -1; dlActive = false;
   hideTapHint();
   setScreenOff(false);
   setXferPause(false);
@@ -1079,10 +1119,10 @@ function ensureJmuxer(){
       send({t:'kf'});
     } });
 }
-/* 切换画质会重建解码器，重建期间 video 是黑的：先把当前帧画到画布上定格，等新帧到达再撤掉 */
+/* 切换画质会重建解码器，重建期间画面是空的：先把当前帧画到画布上定格，等新帧到达再撤掉 */
 function freezeFrame(){
   try{
-    const vw = video.videoWidth, vh = video.videoHeight;
+    const vw = srcW(), vh = srcH();
     if(!vw || !vh) return;
     const box = $('stage').getBoundingClientRect();
     const c = $('freeze');
@@ -1092,11 +1132,192 @@ function freezeFrame(){
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, c.width, c.height);
     const s = Math.min(c.width/vw, c.height/vh);
     const dw = vw*s, dh = vh*s;
-    ctx.drawImage(video, (c.width-dw)/2, (c.height-dh)/2, dw, dh);
+    ctx.drawImage(srcEl(), (c.width-dw)/2, (c.height-dh)/2, dw, dh);
     c.style.display = 'block';
   }catch(e){}
 }
 function unfreeze(){ const c = $('freeze'); if(c) c.style.display = 'none'; }
+
+/* ================= 解码路径：WebCodecs（首选）/ MSE（回退） ================= */
+/* 帧头里的 flags 已由被控端给出关键帧标记，这里不需要再扫描 NAL 猜 IDR。
+   画布只保留「最新一帧」：解码永远不排队，画面不会越看越慢，也不需要倍速/seek 追帧。 */
+function wcSupported(){
+  return !wcBroken && typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+}
+/** 当前真正显示画面的元素与尺寸：WebCodecs 用画布，MSE 用 video（坐标换算共用这套） */
+function srcEl(){ return wcShown ? $('vcanvas') : video; }
+function srcW(){ return wcShown ? (($('vcanvas') || {}).width | 0) : (video.videoWidth | 0); }
+function srcH(){ return wcShown ? (($('vcanvas') || {}).height | 0) : (video.videoHeight | 0); }
+
+/** 从 SPS 推出 avc1.PPCCLL：VideoDecoder 靠它判断能不能解这段码流 */
+function avcCodecFromCfg(cfg){
+  const hex = v => (v & 0xff).toString(16).padStart(2, '0');
+  for(let i = 0; i + 4 < cfg.length; i++){
+    let o = -1;
+    if(cfg[i] === 0 && cfg[i+1] === 0 && cfg[i+2] === 1) o = i + 3;
+    else if(cfg[i] === 0 && cfg[i+1] === 0 && cfg[i+2] === 0 && cfg[i+3] === 1) o = i + 4;
+    if(o > 0 && o + 3 < cfg.length && (cfg[o] & 0x1f) === 7)
+      return 'avc1.' + hex(cfg[o+1]) + hex(cfg[o+2]) + hex(cfg[o+3]);
+  }
+  return '';
+}
+function wcEnsure(){
+  if(wc) return true;
+  if(!wcSupported()) return false;
+  const cv = $('vcanvas');
+  if(!cv) return false;
+  try{
+    const dec = new VideoDecoder({
+      output: wcOnFrame,
+      error: e => wcFail(String((e && (e.message || e.name)) || e || '解码器异常'))
+    });
+    wc = { dec, cv, ctx: cv.getContext('2d'), frame:null, codec:'', needCfg:true, drawing:false };
+    return true;
+  }catch(e){ wcFail('无法创建解码器'); return false; }
+}
+/** 记录最新 SPS/PPS：换分辨率/画质后必须重放配置，且要从 IDR 重新开始 */
+function wcApplyCfg(cfg){
+  wcCfg = cfg ? cfg.slice() : null;
+  const cs = wcCfg ? avcCodecFromCfg(wcCfg) : '';
+  if(!cs){ wcFail('无法从 SPS 识别编码参数'); return false; }
+  wcCodecStr = cs;
+  if(wc) wc.needCfg = true;
+  return true;
+}
+function wcConfigure(){
+  if(!wc || !wcCodecStr) return false;
+  if(wc.codec === wcCodecStr) return true;
+  try{
+    // annexb：直接喂带起始码的 NAL，SPS/PPS 可以内联在关键帧前重放，不需要 description
+    wc.dec.configure({ codec: wcCodecStr, optimizeForLatency: true, avc: { format: 'annexb' } });
+    wc.codec = wcCodecStr;
+    return true;
+  }catch(e){ wcFail('解码器不支持该码流（' + wcCodecStr + '）'); return false; }
+}
+function wcFeed(payload, isIdr, ptsMs){
+  if(!wc && !wcEnsure()) return;
+  if(!wcConfigure()) return;
+  const ts = ptsMs * 1000;
+  try{
+    if(wc.needCfg){
+      // 配置变更后参考链已断：只接 IDR，并在它前面补上 SPS/PPS
+      if(!isIdr || !wcCfg) return;
+      const buf = new Uint8Array(wcCfg.length + payload.length);
+      buf.set(wcCfg); buf.set(payload, wcCfg.length);
+      wc.dec.decode(new EncodedVideoChunk({ type:'key', timestamp:ts, data:buf }));
+      wc.needCfg = false;
+      return;
+    }
+    wc.dec.decode(new EncodedVideoChunk({ type: isIdr ? 'key' : 'delta', timestamp:ts, data:payload }));
+  }catch(e){ wcFail('提交解码失败：' + (e && e.message || e)); }
+}
+function wcOnFrame(f){
+  if(!wc || wcBroken){ try{ f.close(); }catch(_){} return; }
+  const prev = wc.frame;
+  wc.frame = f;
+  if(prev){ try{ prev.close(); }catch(_){} }   // 只保留最新一帧，解码再快也不会越画越旧
+  if(!wc.drawing){ wc.drawing = true; requestAnimationFrame(wcDraw); }
+}
+function wcDraw(){
+  const st = wc;
+  if(!st) return;
+  st.drawing = false;
+  const f = st.frame;
+  if(!f) return;
+  st.frame = null;
+  try{
+    const cv = st.cv;
+    // 独立窗口通常只有 400~500px 宽：按「显示尺寸 × dpr」绘制，不再每帧把 1080p 大位图
+    // 整块上传再让合成器缩小——核显上这一项就是独立窗口比主页面卡的主因。
+    // 尺寸变化不到 12% 就沿用当前位图，避免拖动窗口时每帧重建画布（重建会清屏闪烁）。
+    const fw = f.displayWidth, fh = f.displayHeight;
+    let tw = fw, th = fh;
+    if(isPop){
+      const cw = cv.clientWidth || window.innerWidth || fw;
+      const ch = cv.clientHeight || window.innerHeight || fh;
+      const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+      const k = Math.min(cw * dpr / fw, ch * dpr / fh, 1);
+      if(k < 0.95){
+        const wantW = Math.max(160, Math.round(fw * k / 2) * 2);
+        const wantH = Math.max(160, Math.round(fh * k / 2) * 2);
+        if(!st.tgtW || Math.abs(wantW - st.tgtW) > st.tgtW * 0.12){ st.tgtW = wantW; st.tgtH = wantH; }
+        tw = st.tgtW; th = st.tgtH;
+      } else { st.tgtW = 0; }
+    } else { st.tgtW = 0; }
+    if(cv.width !== tw || cv.height !== th){
+      const rotated = (cv.width > cv.height) !== (tw > th);
+      cv.width = tw; cv.height = th;
+      if(rotated) setTimeout(popOrient, 0);   // 横竖屏变化时让独立窗口跟着转
+    }
+    st.ctx.drawImage(f, 0, 0, tw, th);
+    if(!wcShown){
+      wcShown = true;
+      cv.style.display = 'block';
+      video.style.visibility = 'hidden';
+      hideTapHint();
+    }
+  }catch(_){} finally { try{ f.close(); }catch(_){} }
+  wcDrawCount++; wcLastDrawAt = performance.now();
+  painted = true;
+  markFirstFrame();
+}
+/* 独立窗口的兜底绘制：浏览器会把失焦/被遮挡窗口的 requestAnimationFrame 降频甚至暂停，
+   表现就是「画面停住、一动鼠标才跳」。这里在 400ms 没有新绘制时用定时器补画最新帧，
+   只在 pop 模式下生效；主页面（普通标签页）仍走纯 rAF，不受影响。 */
+if(window.name === 'pcwin'){   // 不能用 isPop：它在本文件后面才声明（TDZ）
+  setInterval(()=>{
+    const st = wc;
+    if(!st || !st.frame || st.drawing) return;
+    if(performance.now() - wcLastDrawAt < 400) return;
+    st.drawing = true;
+    try{ wcDraw(); }catch(_){}
+  }, 300);
+}
+/** 彻底关闭 WebCodecs 并回到 video 元素（失败回退用） */
+function wcTeardown(){
+  const st = wc; wc = null;
+  if(st){
+    if(st.frame){ try{ st.frame.close(); }catch(_){} }
+    try{ st.dec.close(); }catch(_){}   // 已 closed 时会抛，忽略即可
+  }
+  if(wcShown){
+    wcShown = false;
+    const cv = $('vcanvas');
+    if(cv) cv.style.display = 'none';
+    video.style.visibility = '';
+  }
+}
+/** 只关解码器、保留画布上的最后一帧：卡死自愈用，画面不会黑一下 */
+function wcReset(){
+  const st = wc; wc = null;
+  if(!st) return;
+  if(st.frame){ try{ st.frame.close(); }catch(_){} }
+  try{ st.dec.close(); }catch(_){}   // 同上
+}
+/** WebCodecs 不可用/解码报错：永久回退 MSE，不能让用户停在黑屏 */
+function wcFail(msg){
+  if(wcBroken) return;
+  wcBroken = true;
+  lastMseError = msg || 'WebCodecs 不可用';
+  wcTeardown();
+  ensureJmuxer();
+  if(lastCfg && jm){ try{ jm.feed({video: lastCfg}); videoCfgFrames++; }catch(_){} }
+  lastPts = null; firstFrameSeen = false;
+  if(authed && connected){
+    toast('低延迟解码不可用，已切回兼容模式');
+    try{ send({t:'kf'}); }catch(_){}
+  }
+}
+/** 首帧真正上屏后的统一收尾（两条解码路径共用） */
+function markFirstFrame(){
+  if(firstFrameSeen) return;
+  firstFrameSeen = true; firstFrameAt = performance.now();
+  kfTries = 0; decoderRebuilt = false;   // 画面已恢复：下次卡顿时重新走完整恢复流程
+  $('loading').style.display = 'none'; unfreeze();
+  if(wcShown) return;
+  kickVideoPlay();   // 首帧到了就立刻起播；若被浏览器拦截，会转为「点一下画面开始播放」提示
+  setTimeout(()=>{ if(authed && video.paused) showTapHint(); }, 500);
+}
 
 /* ================= connect ================= */
 function escHtml(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
@@ -1258,13 +1479,13 @@ function processMsg(m){
       hideTapHint(); watchPaint(); firstFrameAt = 0;
       // 记住本次成功的 PIN：下次从相同地址打开（含被扫码器丢掉 #片段的链接）自动填好并连接
       try{ if(/^\d{6}$/.test(curPin)) localStorage.setItem('pcPin:'+location.host, curPin); }catch(_){}
-      hideOverlay(); ensureJmuxer(); firstFrameSeen = false;
+      hideOverlay(); if(!wcSupported()) ensureJmuxer(); firstFrameSeen = false;
       keepScreenAwake();   // 会话期间保持主控端屏幕常亮（不支持的浏览器自动跳过）
       kfTries = 0; lastKfReq = performance.now(); decoderRebuilt = false;
       $('loading').textContent = '画面加载中…'; $('loading').style.display='block';
       $('stRes').textContent = m.w ? (m.w+'×'+m.h) : '';
       $('qualitySel').disabled = false;
-      setPhoneQuality(m.quality || 'orig');
+      setPhoneQuality(m.quality || 'high');
       updateXferUi();
       encRequired = !!m.enc;
       // 视频下行流与密钥派生并行建立：流里的帧是加密的，会等 rxWait 在密钥就绪后解密，
@@ -1393,7 +1614,7 @@ function processMsg(m){
     case 'file-progress':{
       const j = upJobs.get(m.id); if(j) setBar(protoCard.get(m.id) ?? m.id, m.done, j.total); break; }
     case 'file-meta': // 被控端→主控端 文件开始
-      dlId = m.id; dlName = m.name || ('file_'+m.id); dlParts = []; dlAcc = []; dlAccBytes = 0;
+      dlId = m.id; dlName = m.name || ('file_'+m.id); dlParts = []; dlReset();
       dlActive = true; break;
     case 'file-end':
       pendingEnds.delete(m.id);
@@ -1422,7 +1643,7 @@ function processMsg(m){
         if(m.ok && m.path) addOpenBtns(cid, m.path);
         if(m.ok) toast('已保存到被控端：' + (m.path || m.name || ''));
       }
-      dlParts=[]; dlAcc=[]; dlAccBytes=0; dlId=-1; dlActive=false; break;
+      dlParts=[]; dlReset(); dlId=-1; dlActive=false; break;
     case 'clip':
       if(m.s){
         $('clipIn').value = m.s;
@@ -1467,7 +1688,7 @@ function processMsg(m){
       {
         const p = m.path || '';
         // 手机在后台时系统不允许它拉起界面：不再提示「失败」，直接把路径复制到主控剪贴板
-        if(p){ $('fsPath').textContent = p; $('clipIn').value = p; }
+        if(p){ $('fsPath').value = p; $('clipIn').value = p; }
         copyText(p).then(ok=>{
           if(ok) toast('路径已复制到剪贴板：' + p);
           else toast('请手动复制路径：' + p, {warn:true, duration:9000, actionLabel:'复制路径',
@@ -1549,7 +1770,7 @@ async function openStream(){
 function closeStream(){ streamGen++; try { streamAbort && streamAbort.abort(); } catch(e){} streamAbort = null; }
 
 /** 画面卡死（仍能操作）时自动恢复。
- *  rebuildStream=false 只重建 MSE 解码器并请求关键帧，不动网络下行流；
+ *  rebuildStream=false 只重建解码器并请求关键帧，不动网络下行流；
  *  true 才重开下行流（会重新拿到 SPS/PPS），用于连加密视频数据都没到的场景。 */
 function restartVideo(reason, rebuildStream){
   if(!authed || !connected) return false;
@@ -1558,101 +1779,102 @@ function restartVideo(reason, rebuildStream){
   if(now - recoverAt < (reopen ? 8000 : 3000)) return false;
   recoverAt = now;
   toast(reason || '画面无响应，正在自动恢复');
-  // 保留 SPS/PPS：只重建 MSE 时可以直接重放，不必等手机重新下发配置
+  // 保留 SPS/PPS：只重建解码器时可以直接重放，不必等手机重新下发配置
   const cfg = lastCfg ? lastCfg.slice() : null;
   if(reopen) closeStream();
   freezeFrame();
+  wcReset();   // WebCodecs：关解码器，画布上的最后一帧留着（不会黑一下）
   try{ jm && jm.destroy(); }catch(e){}
   jm = null; lastPts = null; lastCfg = null; firstFrameSeen = false;
   lastFrameAt = 0; lastDecoded = 0; lastDecodedAt = now;
-  ensureJmuxer();
-  if(cfg && !reopen){
-    lastCfg = cfg;
-    try{ jm.feed({video: cfg}); videoCfgFrames++; }catch(e){}
+  if(wcSupported()){
+    if(cfg){ lastCfg = cfg; wcApplyCfg(cfg); }
+  } else {
+    ensureJmuxer();
+    if(cfg && !reopen){
+      lastCfg = cfg;
+      try{ jm.feed({video: cfg}); videoCfgFrames++; }catch(e){}
+    }
   }
   $('loading').style.display = 'block';
   if(reopen) setTimeout(()=>{ if(authed && connected) openStream(); }, 300);
   else setTimeout(()=>{ if(authed && connected) send({t:'kf'}); }, 150);
   return true;
 }
-/** 判断一帧 H.264 是否含 IDR 切片（nal_unit_type=5）。
- *  Android MediaCodec 通常输出 Annex-B（带起始码），个别实现是 AVCC（4 字节长度前缀），
- *  两种都识别，避免识别失败时把所有帧都当成可跳过的普通帧。 */
-function isIdrFrame(d){
-  if(!d || d.length < 5) return false;
-  // AVCC：4 字节长度前缀的 NAL 序列，逐个 NAL 判断（IDR 前面可能还有 SEI，不能只看第一个）
-  const len = ((d[0]<<24)|(d[1]<<16)|(d[2]<<8)|d[3]) >>> 0;
-  if(len > 0 && len <= d.length - 4){
-    let off = 4;
-    while(off + 4 <= d.length){
-      const l = ((d[off]<<24)|(d[off+1]<<16)|(d[off+2]<<8)|d[off+3]) >>> 0;
-      if(l <= 0 || off + 4 + l > d.length) break;
-      if((d[off+4] & 0x1f) === 5) return true;
-      off += 4 + l;
-    }
-    return false;
-  }
-  // Annex-B：扫描整个缓冲区里的起始码
-  for(let i=0;i+3<d.length;i++){
-    if(d[i]===0 && d[i+1]===0 && d[i+2]===1 && (d[i+3]&0x1f)===5) return true;
-  }
-  return false;
-}
 function handleBin(u8){  if(!u8 || !u8.length) return;
   bytesAcc += u8.length;
   videoBytesTotal += u8.length;
   const type = u8[0];
-  if(type === 0x01 && jm){
-    // 视频帧：[4B 采集时间戳 ms BE][H.264]。按真实帧间隔设置 duration，
-    // 但单帧最长只挂 100ms：Surface 编码器静止时不出帧，静止后的首帧间隔=静止时长，
-    // 不封顶会把这段空白注入播放时间轴，造成长达 1 秒的人为延迟
+  if(type === 0x01){
+    // 视频帧：[0x01][pts 4B][seq 4B][flags 1B][H.264]
+    if(u8.length < 11) return;
     const pts = ((u8[1]<<24)|(u8[2]<<16)|(u8[3]<<8)|u8[4]) >>> 0;
-    const payload = u8.subarray(5);
-    // 积压时丢普通帧，但丢过一帧之后参考链就断了：等下一个关键帧(IDR)再继续喂。
+    // 关键帧标记由被控端给出（MediaCodec 的 BUFFER_FLAG_KEY_FRAME），不再扫描 NAL 去猜：
+    // 猜错的代价是把整段画面当成 P 帧丢掉，主控就是永久黑屏（3.0.1 就是这么挂的）。
+    const isIdr = (u8[9] & 1) === 1;
+    const payload = u8.subarray(10);
+    // 积压时丢普通帧，但丢过一帧之后参考链就断了：等下一个关键帧再继续喂。
     // 首帧之前不做这个等待：刚连接时本来就要等 IDR，再拦一道只会让起播更慢。
-    const isIdr = isIdrFrame(payload);
     if(isIdr){ vidDropUntilIdr = false; vidWaitIdr = 0; }
     if(vidDropUntilIdr && !isIdr && firstFrameSeen){
-      // 最多等 12 帧就放行一帧，避免关键帧识别异常时永久冻结
+      // 最多等 12 帧就放行一帧：宁可短暂花屏，也绝不能因为任何原因一直不出画面
+      vidDropped++;
       if(++vidWaitIdr < 12) return;
       vidDropUntilIdr = false;
     }
-    if(vidPending > 4 && !isIdr && firstFrameSeen){
+    // WebCodecs 下「丢一帧不喂」会直接断参考链，要一直花到下一个 IDR（高清 GOP 4 秒）；
+    // 所以阈值给到 24（约 0.4 秒队列）——只有解码真跟不上时才丢，正常抖动不动参考帧。
+    const busy = wc ? (wc.dec.decodeQueueSize > 24) : (vidPending > 4);
+    if(busy && !isIdr && firstFrameSeen){
       vidDropUntilIdr = true; vidWaitIdr = 0;
+      vidDropped++;
       const now = performance.now();
       if(now - dropReqAt > 700 && authed){ dropReqAt = now; try{ send({t:'kf'}); }catch(_){} }
       return;
     }
-    videoFeedFrames++;
-    try{
-      if(lastPts === null) jm.feed({video: payload});
-      else jm.feed({video: payload, duration: Math.min(100, Math.max(1, (pts - lastPts) >>> 0))});
-    }catch(e){ videoMseErrors++; lastMseError = String(e && e.message || e); }
-    lastPts = pts;
     lastFrameAt = performance.now();
     if(lastDecodedAt === 0) lastDecodedAt = lastFrameAt;
-    if(!firstFrameSeen){
-      firstFrameSeen = true; firstFrameAt = performance.now();
-      kfTries = 0; decoderRebuilt = false;   // 画面已恢复：下次卡顿时重新走完整恢复流程
-      $('loading').style.display='none'; unfreeze();
-      kickVideoPlay();   // 首帧到了就立刻起播；若被浏览器拦截，会转为「点一下画面开始播放」提示
-      setTimeout(()=>{ if(authed && video.paused) showTapHint(); }, 500);
+    if(wcSupported()){
+      wcFeed(payload, isIdr, pts);
+    } else if(jm){
+      // MSE 回退路径：按真实帧间隔设置 duration，但单帧最长只挂 100ms ——
+      // Surface 编码器静止时不出帧，静止后的首帧间隔=静止时长，不封顶会注入长达 1 秒的空档
+      videoFeedFrames++;
+      try{
+        if(lastPts === null) jm.feed({video: payload});
+        else jm.feed({video: payload, duration: Math.min(100, Math.max(1, (pts - lastPts) >>> 0))});
+      }catch(e){ videoMseErrors++; lastMseError = String(e && e.message || e); }
+      lastPts = pts;
+      markFirstFrame();
     }
   }
-  else if(type === 0x03 && jm){
-    // SPS/PPS 配置包。jmuxer 2.x 只解析一次 SPS/PPS，切画质/旋转后分辨率变了必须重建 MSE，
-    // 否则新分辨率的帧无法解码 → 黑屏（但触控仍可用）。配置字节变化时销毁重建 JMuxer。
+  else if(type === 0x03){
+    // SPS/PPS 配置包：切画质/旋转后分辨率变了，两条路径都必须按新配置重建
     const cfg = u8.subarray(1);
-    if(lastCfg && !sameBytes(lastCfg, cfg)){
-      freezeFrame();   // 定格旧画面，避免重建 MSE 期间黑屏
-      try{ jm.destroy(); }catch(e){}
-      jm = null; ensureJmuxer();
-      firstFrameSeen = false;   // 新分辨率首帧到达后再撤掉定格
-    }
+    const changed = !!lastCfg && !sameBytes(lastCfg, cfg);
     lastCfg = cfg.slice();
-    lastPts = null;
     videoCfgFrames++;
-    try{ jm.feed({video: cfg}); }catch(e){ videoMseErrors++; lastMseError = String(e && e.message || e); }
+    if(wcSupported()){
+      // 新配置：下一个 IDR 前重放 SPS/PPS，并重设解码参数（codec 变了会自动 reconfigure）
+      wcApplyCfg(cfg);
+      if(wc) wc.needCfg = true;
+      if(changed){
+        // 旋转/切档后分辨率变了：先定格旧画面，等新配置的首帧到了再撤。
+        // 之前只有 MSE 路径做了定格，WebCodecs 路径会黑到新 IDR 出来，就是「转屏黑几秒」。
+        freezeFrame();
+        firstFrameSeen = false;
+      }
+    } else {
+      if(changed && jm){
+        freezeFrame();   // 定格旧画面，避免重建 MSE 期间黑屏
+        try{ jm.destroy(); }catch(e){}
+        jm = null;
+        firstFrameSeen = false;   // 新分辨率首帧到达后再撤掉定格
+      }
+      ensureJmuxer();
+      lastPts = null;
+      try{ jm.feed({video: cfg}); }catch(e){ videoMseErrors++; lastMseError = String(e && e.message || e); }
+    }
   }
   else if(type === 0x02 && dlId >= 0){ pushDlChunk(u8.subarray(1)); }
 }
@@ -1666,6 +1888,17 @@ function startTimers(){
       // UU 这类远程软件也是显示平均码率，用户才看得懂「安静时低、动起来高」。
       bpsAvg = bpsAvg ? bpsAvg*0.65 + inst*0.35 : inst;
       $('stBps').textContent = '≈' + Math.round(bpsAvg) + ' kbps';
+      // 仅 ?diag=1 时追加：缓冲秒数越大说明越「慢几拍」，丢帧数持续增长说明链路在丢参考帧
+      if(DIAG){
+        $('stBps').textContent += (wcShown ? ' · wc' : ' · mse');
+        if(wcShown){
+          $('stBps').textContent += ' · 队列' + (wc.dec.decodeQueueSize | 0) + ' · 丢' + vidDropped;
+        } else {
+          const bf = (video.buffered && video.buffered.length)
+            ? video.buffered.end(video.buffered.length-1) - video.currentTime : 0;
+          $('stBps').textContent += ' · 缓冲' + Math.round(bf*1000) + 'ms · 丢' + vidDropped;
+        }
+      }
       bytesAcc=0; lastBytesT=now;
     }
     // 连接保活：ping 每 2 秒一次，15 秒内没有任何接收（WS 或下行流 TLV 帧）才认为链路已死
@@ -1675,38 +1908,28 @@ function startTimers(){
       toast('连接无响应，正在重连…');
       try{ ws && ws.close(); }catch(e){}
     }
-    // 低延迟追帧：小幅落后用 1.25x/1.6x 平滑加速，超过 0.65s 直接追到最新关键帧附近。
-    // 硬跳冷却 1.2s；seek 后浏览器可能短暂 waiting，不能每个 200ms 周期重复跳。
-    if(video.buffered && video.buffered.length){
-      const end = video.buffered.end(video.buffered.length-1);
-      const behind = end - video.currentTime;
-      const nowMs = performance.now();
-      if(behind > 0.65 && nowMs - lastJump > 1200 && !video.seeking){
-        video.currentTime = Math.max(video.currentTime, end - 0.04);
-        video.playbackRate = 1; lastJump = nowMs;
-      }
-      else if(behind > 0.28){ if(video.playbackRate !== 1.6) video.playbackRate = 1.6; }
-      else if(behind > 0.10){ if(video.playbackRate !== 1.25) video.playbackRate = 1.25; }
-      else if(video.playbackRate !== 1){ video.playbackRate = 1; }
-    }
-    if(video.paused) kickVideoPlay();
+    // 追帧逻辑已删除：WebCodecs 路径只画最新一帧，MSE 路径靠「拥塞丢 P 帧 + 等 IDR」保持实时，
+    // 不再需要 1.25x/1.6x 倍速与 seek —— 那套在手机上反而容易把播放器搞停。
+    if(!wcShown && video.paused) kickVideoPlay();
     // 隐私保护/DRM 界面被系统禁止采集时，码流是正常的关键帧但画面全黑。
-    // 每秒采样中心像素，连续 4 秒全黑才提示一次，避免误报（用户真的在看黑屏页面）。
+    // 每秒采样中心像素（WebCodecs 下采样画布），连续 4 秒全黑才提示一次，避免误报。
     if(authed && firstFrameSeen && !xferPaused && now - lastSampleAt > 1000){
       lastSampleAt = now;
       try{
         if(!sampleCv){ sampleCv = document.createElement('canvas'); sampleCv.width = sampleCv.height = 1; }
         const c2 = sampleCv.getContext('2d', { willReadFrequently:true });
-        const vw = video.videoWidth, vh = video.videoHeight;
-        c2.drawImage(video, (vw>>1), (vh>>1), 1, 1, 0, 0, 1, 1);
-        const d = c2.getImageData(0, 0, 1, 1).data;
-        if(d[0] < 10 && d[1] < 10 && d[2] < 10){
-          if(!blackAt) blackAt = now;
-          if(!blackNotified && now - blackAt > 4000){
-            blackNotified = true;
-            toast('画面持续全黑：多为系统「隐私保护」或息屏导致，退出受保护界面后即可恢复', { warn:true, duration:9000 });
-          }
-        } else { blackAt = 0; blackNotified = false; }
+        const vw = srcW(), vh = srcH();
+        if(vw > 0 && vh > 0){
+          c2.drawImage(srcEl(), (vw>>1), (vh>>1), 1, 1, 0, 0, 1, 1);
+          const d = c2.getImageData(0, 0, 1, 1).data;
+          if(d[0] < 10 && d[1] < 10 && d[2] < 10){
+            if(!blackAt) blackAt = now;
+            if(!blackNotified && now - blackAt > 4000){
+              blackNotified = true;
+              toast('画面持续全黑：多为系统「隐私保护」或息屏导致，退出受保护界面后即可恢复', { warn:true, duration:9000 });
+            }
+          } else { blackAt = 0; blackNotified = false; }
+        }
       }catch(_){}
     }
     // 已收到帧但画面没真正上屏（play() 没报错、内核等手势才绘制）：静态提示点击即可，
@@ -1724,17 +1947,20 @@ function startTimers(){
         if(restartVideo('等待画面关键帧，正在重建解码器', false)) decoderRebuilt = true;
       }
     }
-    // 卡死检测：新帧还在到达，但解码帧数 6 秒没有增加 → 重建解码器/下行流。
-    // 用解码帧数而不是播放进度，避免追帧 seek 造成的假恢复；静止画面编码器不出帧，也不会误触发。
+    // 卡死检测：新帧还在到达，但画面 6 秒没有更新 → 重建解码器/下行流。
+    // WebCodecs 用绘制帧数，MSE 用解码帧数；静止画面编码器不出帧，两种情况都不会误触发。
     // 阈值放宽到 6 秒：高码率下一两秒的解码抖动不再触发整条流重建（重建会让画面重新缓冲）
     let decoded = null;
-    try{ if(video.getVideoPlaybackQuality) decoded = video.getVideoPlaybackQuality().totalVideoFrames; }catch(e){}
-    if(decoded == null && typeof video.webkitDecodedFrameCount === 'number') decoded = video.webkitDecodedFrameCount;
+    if(wcShown) decoded = wcDrawCount;
+    else {
+      try{ if(video.getVideoPlaybackQuality) decoded = video.getVideoPlaybackQuality().totalVideoFrames; }catch(e){}
+      if(decoded == null && typeof video.webkitDecodedFrameCount === 'number') decoded = video.webkitDecodedFrameCount;
+    }
     if(decoded != null){
       if(decoded !== lastDecoded){ lastDecoded = decoded; lastDecodedAt = now; }
       if(authed && connected && !document.hidden && lastFrameAt > lastDecodedAt && now - lastDecodedAt > 6000)
         restartVideo('画面无响应，正在自动恢复');
-      else if(video.error) restartVideo('画面异常，正在自动恢复');
+      else if(!wcShown && video.error) restartVideo('画面异常，正在自动恢复');
     }
   }, 200);
 }
@@ -1744,8 +1970,8 @@ function startTimers(){
    点在黑边上不能夹到 0/1 再发出去 —— 夹紧后正好落在状态栏/导航栏手势区，
    会出现「点黑边结果手机返回了」的误触。inside=false 时调用方直接丢弃该事件。 */
 function norm(e){
-  const r = video.getBoundingClientRect();
-  const vw = video.videoWidth || 9, vh = video.videoHeight || 16;
+  const r = srcEl().getBoundingClientRect();
+  const vw = srcW() || 9, vh = srcH() || 16;
   const s = Math.min(r.width/vw, r.height/vh);
   const dw = vw*s, dh = vh*s, ox = (r.width-dw)/2, oy = (r.height-dh)/2;
   const nx = (e.clientX-r.left-ox)/dw, ny = (e.clientY-r.top-oy)/dh;
@@ -1760,15 +1986,15 @@ function norm(e){
    实测是黑块才盖一层浅色面板（不是黑洞，也不挡真能看到键盘的机型）。 */
 var imeOnHost = false, imeH = 0, kbBandTimer = null, kbSample = null, kbSampleCtx = null;
 function phoneContentRect(){
-  const r = video.getBoundingClientRect(), sr = $('stage').getBoundingClientRect();
-  const vw = video.videoWidth || 1080, vh = video.videoHeight || 2400;
+  const r = srcEl().getBoundingClientRect(), sr = $('stage').getBoundingClientRect();
+  const vw = srcW() || 1080, vh = srcH() || 2400;
   const s = Math.min(r.width/vw, r.height/vh);
   const dw = vw*s, dh = vh*s;
   return { x:(r.left-sr.left)+(r.width-dw)/2, y:(r.top-sr.top)+(r.height-dh)/2, w:dw, h:dh, vw, vh };
 }
 function kbBandIsBlack(rc){
   try{
-    if(!video.videoWidth || video.readyState < 2) return false;
+    if(!srcW() || (!wcShown && video.readyState < 2)) return false;
     if(!kbSample){
       kbSample = document.createElement('canvas'); kbSample.width = kbSample.height = 1;
       kbSampleCtx = kbSample.getContext('2d', { willReadFrequently:true });
@@ -1776,7 +2002,7 @@ function kbBandIsBlack(rc){
     const h = Math.min(0.6, Math.max(0.02, imeH));
     const sx = Math.max(0, Math.min(rc.vw-1, Math.floor(rc.vw/2)));
     const sy = Math.max(0, Math.min(rc.vh-1, Math.floor(rc.vh*(1 - h/2))));
-    kbSampleCtx.drawImage(video, sx, sy, 1, 1, 0, 0, 1, 1);
+    kbSampleCtx.drawImage(srcEl(), sx, sy, 1, 1, 0, 0, 1, 1);
     const d = kbSampleCtx.getImageData(0, 0, 1, 1).data;
     return (d[0]+d[1]+d[2])/3 < 18;
   }catch(_){ return false; }
@@ -1834,11 +2060,25 @@ touch.addEventListener('pointermove', e => {
   // 手指划出画面后继续发夹紧坐标：滑动到边缘停住是正常操作，不能中断手势
   lastMoveAt.set(e.pointerId, now);
   pts.set(e.pointerId, p);
-  send({t:'touch', a:'move', p:e.pointerId & 255, x:p.x, y:p.y});
+  queueMove(e.pointerId, p);
 });
+/** 把 move 攒到下一帧一起发：一次加密一条消息，比每个事件都加密发送省一半以上开销 */
+function queueMove(id, p){
+  pendingMoves.set(id, p);
+  if(!moveRaf) moveRaf = requestAnimationFrame(flushMoves);
+}
+function flushMoves(){
+  moveRaf = 0;
+  if(!pendingMoves.size) return;
+  const batch = [];
+  for(const [id, p] of pendingMoves) batch.push([id, p]);
+  pendingMoves.clear();
+  for(const [id, p] of batch) send({t:'touch', a:'move', p:id & 255, x:p.x, y:p.y});
+}
 function up(e){
   if(!authed || !pts.has(e.pointerId)) return;
   const p = norm(e); pts.delete(e.pointerId); lastMoveAt.delete(e.pointerId);
+  pendingMoves.delete(e.pointerId);   // 未发出去的 move 作废，绝不能在 up 之后才到
   send({t:'touch', a:'up', p:e.pointerId & 255, x:p.x, y:p.y});
   // 只有点击落在远端输入框上才唤起本机输入法（需要打字时也可点底部「输入」）；
   // 位置表没命中也不要紧：被控端系统输入法弹出后会发 ime 消息，主控再跟上
@@ -1862,6 +2102,7 @@ function requestEditRects(){
    被控端就一直停在「手指按着」的状态：画面卡在拖拽中途、点什么都不响应，只能重连。
    这里按最后已知坐标补发 up，代价只是多一帧消息。 */
 function releaseAllPointers(){
+  pendingMoves.clear();
   if(!pts.size){ lastMoveAt.clear(); return; }
   for(const [id, p] of pts){
     try{ touch.releasePointerCapture(id); }catch(_){}
@@ -2013,12 +2254,26 @@ document.addEventListener('drop', e => {
 /* ---- 被控端文件管理：主控侧浏览被控端存储（借鉴小米妙享），点文件夹进入、点文件下载 ---- */
 let fsCur='', fsParent='';
 function fsReq(path){ if(authed) send({t:'fs-list', path:path||''}); else toast('请先连接'); }
+/* 路径栏可编辑：输入绝对路径回车直达；是否存在由被控端判断，不存在会回 fs-err 提示 */
+$('fsPath').addEventListener('keydown', e=>{
+  if(e.key === 'Enter'){
+    e.preventDefault();
+    const v = $('fsPath').value.trim();
+    $('fsPath').blur();
+    if(v && authed) fsReq(v);
+  } else if(e.key === 'Escape'){
+    $('fsPath').value = fsCur || '/sdcard';
+    $('fsPath').blur();
+  }
+});
+// 失焦时恢复成当前正在浏览的路径，避免栏里长期停留一段没生效的输入
+$('fsPath').addEventListener('blur', ()=>{ if(!$('fsPath').readOnly) $('fsPath').value = fsCur || '/sdcard'; });
 function fsJoin(base,name){ return base.replace(/\/+$/,'')+'/'+name; }
 function fmtSize(n){ if(n<1024) return n+' B'; if(n<1048576) return (n/1024).toFixed(1)+' KB'; if(n<1073741824) return (n/1048576).toFixed(1)+' MB'; return (n/1073741824).toFixed(2)+' GB'; }
 function renderFs(m){
   fsLast=m;
   fsCur=m.path||''; fsParent=m.parent||'';
-  $('fsPath').textContent=fsCur||'/sdcard';
+  $('fsPath').value=fsCur||'/sdcard';
   $('fsUp').disabled=!fsParent;
   const box=$('fsList'); box.innerHTML='';
   if(fsParent){
@@ -2067,13 +2322,14 @@ function setShareView(on){
   $('fsMultiBtn').style.display=shareView?'none':'';
   $('fsShareClear').style.display=shareView?'':'none';
   $('fsUp').disabled=shareView;
+  $('fsPath').readOnly = !!shareView;   // 分享视图的路径栏只是说明文字，不可编辑
   $('btnDl').style.display='none';
   if(shareView){ fsMulti=false; fsSel.clear(); updateFsSel(); }
 }
 function renderShare(m){
   fsLast=null; fsCur=''; fsParent='';
   setShareView(true);
-  $('fsPath').textContent='分享目录（最近 7 天）';
+  $('fsPath').value='分享目录（最近 7 天）';
   $('fsHint').textContent='';
   const box=$('fsList'); box.innerHTML='';
   const es=m.entries||[];
@@ -2849,7 +3105,7 @@ function popEdgeUi(e){
 let popLastLand = null;
 function popOrient(){
   if(!isPop) return;
-  const vw = video.videoWidth, vh = video.videoHeight;
+  const vw = srcW(), vh = srcH();
   if(!vw || !vh) return;
   const land = vw > vh;
   if(popLastLand === null){ popLastLand = land; return; }   // 首帧只记方向，不动刚开好的窗口
@@ -2876,7 +3132,7 @@ if(isPop){
 function openStandaloneWindow(){
   if(!authed){ toast('请先连接再打开独立窗口'); return; }
   if(location.protocol === 'file:'){ toast('请通过 http 地址打开主控页后再使用独立窗口'); return; }
-  const vw = video.videoWidth || 9, vh = video.videoHeight || 20;
+  const vw = srcW() || 9, vh = srcH() || 20;
   const aspect = vw / vh;
   const bars = 0;   // 独立窗口内顶/底栏是悬浮自动隐藏层，画面铺满窗口，不再为工具栏预留高度
   const availW = screen.availWidth || 1280, availH = screen.availHeight || 900;
@@ -2888,20 +3144,23 @@ function openStandaloneWindow(){
   const top = Math.max(0, Math.round((availH - winH) / 2));
   // PIN 不进 URL（避免地址栏/历史记录明文暴露）：新窗口与本页同源，连接成功时 PIN 已存
   // localStorage，新窗口启动自动读取并连接
-  const url = location.origin + location.pathname;
+  const url = location.origin + location.pathname + location.search;   // 带上 ?diag=1，独立窗口里也能看队列数据
   const w = window.open('', 'pcwin',
     'popup=yes,resizable=yes,width=' + winW + ',height=' + winH + ',left=' + left + ',top=' + top);
   if(!w){ toast('浏览器拦截了独立窗口，请允许本站弹出窗口后重试'); return; }
   try{ w.location.replace(url); }catch(_){ w.location.href = url; }
   try{ w.focus(); }catch(_){}
-  // 等浏览器把标题栏/地址栏算出来后再校正一次，让内容区正好是手机比例
-  setTimeout(()=>{
+  // 等浏览器把标题栏/地址栏算出来后校正：350ms 先校一次（少一次尺寸跳动），
+  // 个别浏览器此时 chrome 高度还没稳定，1.4 秒再补一次
+  const fitWin = ()=>{
     try{
       if(w.closed) return;
       const chromeW = w.outerWidth - w.innerWidth, chromeH = w.outerHeight - w.innerHeight;
       if(chromeW >= 0 && chromeH > 0) w.resizeTo(contentW + chromeW, contentH + bars + chromeH);
     }catch(_){}
-  }, 1500);
+  };
+  setTimeout(fitWin, 350);
+  setTimeout(fitWin, 1400);
   userEnded = true;   // 阻止本页 onclose 自动重连
   closeStream();
   clearInterval(pingTimer); clearInterval(statTimer);
@@ -2917,10 +3176,35 @@ $('btnKb').onclick = ()=>{
   if(!authed){ toast('请先连接被控端'); return; }
   focusKb();
 };
+/* 一键截图：把当前上屏的这一帧存成 PNG。
+   两条解码路径都从真正显示画面的元素取（WebCodecs 是画布，MSE 是 video），
+   不经过被控端，所以不受「隐私保护」以外的任何限制，也不影响投屏性能。 */
+$('btnShot').onclick = ()=>{
+  if(!authed){ toast('请先连接被控端'); return; }
+  const el = srcEl(), w = srcW(), h = srcH();
+  if(!w || !h){ toast('画面还没准备好，请稍候'); return; }
+  try{
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(el, 0, 0, w, h);
+    c.toBlob(b=>{
+      if(!b){ toast('截图失败，请重试'); return; }
+      const d = new Date();
+      const p = n => String(n).padStart(2, '0');
+      const name = '随手控-' + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate()) +
+        '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.png';
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(b); a.download = name;
+      document.body.appendChild(a); a.click();
+      setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+      toast('已保存截图：' + name);
+    }, 'image/png');
+  }catch(e){ toast('截图失败：' + (e && e.message || e)); }
+};
 /* 手机主控全屏跟随：浏览器不允许网页凭空全屏/旋转屏幕，点「全屏」进入全屏后才按被控画面方向锁定；
    全屏内被控横竖屏变化时自动重锁，退出全屏解锁——让被控的全屏画面在主控上也铺满成全屏模样 */
 function fsLockOrient(){
-  const vw = video.videoWidth, vh = video.videoHeight;
+  const vw = srcW(), vh = srcH();
   const want = (vw && vh && vw > vh) ? 'landscape' : 'portrait';
   try{ if(screen.orientation && screen.orientation.lock) screen.orientation.lock(want).catch(()=>{}); }catch(_){}
 }
@@ -2972,7 +3256,7 @@ document.addEventListener('visibilitychange', ()=>{
   if(userEnded || endNotified) return;
   if(reconnectWhenVisible) reconnectNow();   // 首次连接失败时切到后台：回来后也要能继续重试
   // 复位检测基准 + 直接追到缓冲最新帧 + 要一个关键帧，画面秒恢复，不等看门狗/自动恢复
-  lastDecodedAt = performance.now(); lastFrameAt = 0; lastJump = 0;
+  lastDecodedAt = performance.now(); lastFrameAt = 0;
   try{
     if(video.buffered && video.buffered.length){
       video.currentTime = video.buffered.end(video.buffered.length-1) - 0.02;

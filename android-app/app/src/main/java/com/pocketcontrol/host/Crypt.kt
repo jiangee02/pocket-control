@@ -45,6 +45,27 @@ object Crypt {
         return if (n == out.size - 12) out else out.copyOf(12 + n)
     }
 
+    // 原地加密时 IV 要写到另一段缓冲区，12 字节按线程复用
+    private val ivBuf = ThreadLocal.withInitial { ByteArray(12) }
+
+    /**
+     * 原地加密：密文直接写回 [buf] 的 [off, off+len) 区间，IV 写到 buf[ivOff, ivOff+12)。
+     * 视频每帧几十 KB，这样能省掉「明文一份 + 密文一份」的整帧拷贝。
+     * 要求 ivOff + 12 <= off（IV 区不能和明文区重叠）。
+     * @return 这一段的总长度（12 + len），IV 在前
+     */
+    fun encryptInPlace(key: SecretKeySpec, buf: ByteArray, off: Int, len: Int, ivOff: Int): Int {
+        val iv = ivBuf.get()!!
+        rng.nextBytes(iv)
+        val c = cipher.get()!!
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        // in/out 同一数组同一位置：Conscrypt/OpenSSL 与 SunJCE 都支持原地 GCM。
+        // 不支持的实现会抛异常，调用方必须退回 encrypt()（多一次拷贝，绝不丢帧）。
+        val n = c.doFinal(buf, off, len, buf, off)
+        System.arraycopy(iv, 0, buf, ivOff, 12)
+        return 12 + n
+    }
+
     fun decrypt(key: SecretKeySpec, data: ByteArray): ByteArray {
         require(data.size >= 28) { "ciphertext too short" }
         val c = cipher.get()!!

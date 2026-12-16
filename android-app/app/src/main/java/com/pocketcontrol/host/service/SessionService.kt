@@ -74,8 +74,8 @@ class SessionService : Service() {
         const val ACTION_STOP = "com.pocketcontrol.host.STOP"
         const val ACTION_QUALITY = "com.pocketcontrol.host.QUALITY"
         private const val SELF_CLIP_ECHO_WINDOW_MS = 5000L
-        val QUALITY_PRESETS = setOf("low", "mid", "high", "orig")
-        val QUALITY_NAMES = mapOf("low" to "流畅", "mid" to "均衡", "high" to "高清", "orig" to "原画")
+        val QUALITY_PRESETS = setOf("low", "mid", "high")
+        val QUALITY_NAMES = mapOf("low" to "流畅", "mid" to "均衡", "high" to "高清")
         /** 码率上限相关：不再提供帧率档位，镜像最高就是 60fps，有多少给多少 */
 
         @Volatile var instance: SessionService? = null
@@ -107,9 +107,14 @@ class SessionService : Service() {
 
     /** 下行流通道（视频/文本推给主控），独立于 WebSocket */
     interface StreamSink {
-        /** @param droppable 拥塞时能否丢弃：只有非关键帧视频为 true，
+        /** 发送一段尚未打 TLV 头的已加密负载（文本/文件/配置等小消息）。
+         *  @param droppable 拥塞时能否丢弃：只有非关键帧视频为 true，
          *  关键帧/配置/文本/文件必须送达，否则主控会永久黑屏。 */
         fun send(type: Int, payload: ByteArray, droppable: Boolean = false)
+        /** 发送一条已带 5 字节 TLV 头的完整帧（[type][len4][密文]）。
+         *  视频每帧几十 KB，走这条路省掉一次整帧拷贝，实现里直接入队即可。
+         *  @param ptsMs 该帧的采集时间(ms)，0 表示无时间戳（配置/文本）；发送队列据此按「时间」判断积压。 */
+        fun sendFramed(framed: ByteArray, droppable: Boolean, ptsMs: Long = 0L)
         fun close()
         /** 清掉队列里积压的旧视频帧（文本帧保留），传输开始/结束时让画面立刻回到实时 */
         fun flushVideo() {}
@@ -137,12 +142,20 @@ class SessionService : Service() {
                 if (isSessionActive && streamClients.contains(sink)) requestKeyFrame()
             }, delay)
         }
-        // 静止页面不会产生新帧，「请求关键帧」要等下一帧才生效 —— 这就是重连后一直黑、
-        // 手动点一下才出画面的原因。用 1x1 悬浮窗制造两次轻微的屏幕重绘，把那一帧逼出来。
-        for (delay in longArrayOf(250, 900, 2200)) pokeScreenForFrame(delay)
+        // 静止页面不产生新帧，「请求关键帧」要等下一帧才生效 —— 这就是重连后一直黑、
+        // 手动点一下屏幕才出画面的原因。1.2 秒后如果编码器一帧都没出过，制造一次极小的
+        // 重绘把它逼出来；只在「真的没有帧」时做，不像旧版每次连接都无条件 poke。
+        mainHandler.postDelayed({
+            if (!isSessionActive || !streamClients.contains(sink)) return@postDelayed
+            if ((encoder?.outputFps ?: 0) <= 0) {
+                pokeScreenForFrame(0)
+                mainHandler.postDelayed({ if (isSessionActive) requestKeyFrame() }, 200)
+            }
+        }, 1200)
     }
 
-    /** 制造一次极小的屏幕重绘：SurfaceFlinger 只有收到新的画面才会给编码器送帧 */
+    /** 制造一次极小的屏幕重绘：SurfaceFlinger 只有收到新的画面才会给编码器送帧。
+     *  1x1 透明悬浮窗闪一下即可，不改变用户可见内容（需要悬浮窗权限，没有就跳过）。 */
     private fun pokeScreenForFrame(delayMs: Long) {
         val canOverlay = try { Settings.canDrawOverlays(this) } catch (_: Throwable) { false }
         if (!canOverlay) return
@@ -161,9 +174,10 @@ class SessionService : Service() {
             )
             val added = try { wm.addView(v, lp); true } catch (_: Throwable) { false }
             if (!added) return@postDelayed
-            mainHandler.postDelayed({ try { wm.removeView(v) } catch (_: Throwable) {} }, 120)
+            mainHandler.postDelayed({ try { wm.removeView(v) } catch (_: Throwable) {} }, 150)
         }, delayMs)
     }
+
 
     /** 直连模式不再因为「暂时没有观看者」暂停编码：部分机型 VirtualDisplay 摘掉 Surface
      *  再挂回后不会重新出帧，表现就是「连上了但永远黑屏」。会话期间本来就在前台服务，
@@ -173,6 +187,14 @@ class SessionService : Service() {
     }
 
     fun cachedCfg(): ByteArray? = encoder?.cachedConfig()
+
+    /** 发送队列的积压时间预算：档位越高越宽松——高清宁可多几十毫秒延迟，也绝不丢帧花屏；
+     *  流畅档相反，网络一慢就尽快丢掉旧画面，保证看到的是最新帧。 */
+    fun streamLagBudgetMs(): Long = when (encoder?.preset ?: Pref.quality) {
+        "low" -> 300L
+        "high" -> if (Build.VERSION.SDK_INT >= 31) 700L else 500L
+        else -> 400L
+    }
 
     fun requestKeyFrame() { encoder?.requestKeyframe() }
 
@@ -316,13 +338,6 @@ class SessionService : Service() {
     }
     private var projection: MediaProjection? = null
     private var encoder: ScreenEncoder? = null
-    // 自动调档：只看实测的编码排队与出帧率，不猜机型/处理器（同一颗芯片不同系统版本表现差很多）
-    private var autoWarmupAt = 0L
-    private var lagHighStreak = 0
-    private var lastAutoDownAt = 0L
-    private var autoScale = 1f          // 自动调档只改码率，不改分辨率（改分辨率会黑屏）
-    private var goodStreak = 0
-    private var lastAutoUpAt = 0L
     private var server: HostServer? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var shell: ShellBridge? = null
@@ -448,12 +463,6 @@ class SessionService : Service() {
         sessionStartAt = SystemClock.elapsedRealtime()
         emptyTaskStreak = 0
         cleanupUploadParts(all = false)
-        lagHighStreak = 0
-        goodStreak = 0
-        lastAutoDownAt = 0
-        lastAutoUpAt = 0
-        autoScale = 1f
-        autoWarmupAt = SystemClock.elapsedRealtime() + 10000   // 首帧/首个关键帧期间数字失真，先别判
         val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
         log("随手控 v$ver 会话已启动")
 
@@ -621,48 +630,127 @@ class SessionService : Service() {
 
     private var encFailStreak = 0
     private var lastEncWarnAt = 0L
+    /** 视频帧序号：主控据此判断丢帧/流重启，不需要再靠扫描 NAL 猜关键帧 */
+    private var vidSeq = 0
 
     private fun pushVideo(b: ByteArray, ptsUs: Long, isKeyFrame: Boolean) {
-        // 帧：0x01 + 4B 采集时间戳(ms, BE) + H.264，浏览器按真实间隔播放；配置包(SPS/PPS)：0x03 + H.264
+        // 帧：0x01 + 4B 采集时间戳(ms) + 4B 序号 + 1B 标志(bit0=IDR) + H.264
+        // 配置包(SPS/PPS)：0x03 + H.264（不带时间戳与序号）
         val isCfg = ptsUs < 0
         // 文件传输期间画面整体暂停：编码器继续出帧（重挂 Surface 在部分机型上会永久黑屏），
         // 但普通帧一帧都不下发，Wi-Fi 全给文件；配置包照发，新连上的主控仍能建解码器。
         if (videoHeld && !isCfg) return
-        val head = if (isCfg) 1 else 5
-        val frame = ByteArray(b.size + head)
-        frame[0] = if (isCfg) 0x03 else 0x01
-        if (!isCfg) {
-            val pts = (ptsUs / 1000).toInt()
-            frame[1] = (pts ushr 24 and 0xff).toByte()
-            frame[2] = (pts ushr 16 and 0xff).toByte()
-            frame[3] = (pts ushr 8 and 0xff).toByte()
-            frame[4] = (pts and 0xff).toByte()
-        }
-        System.arraycopy(b, 0, frame, head, b.size)
         val now = SystemClock.elapsedRealtime()
+        val seq = if (isCfg) 0 else ++vidSeq
         try {
-            run {
-                val enc = wrapFrameOrNull(frame)
-                if (enc == null) {
-                    // 加密失败绝不能静默丢帧：真机上会表现为「连上了但一直黑屏、毫无提示」。
-                    encFailStreak++
-                    if (encFailStreak >= 15 && now - lastEncWarnAt > 5000) {
-                        lastEncWarnAt = now
-                        log("视频加密连续失败 ${encFailStreak} 帧，画面无法下发")
-                        try { broadcastText(JSONObject().put("t", "toast")
-                            .put("s", "手机端视频加密失败，画面无法发送").toString()) } catch (_: Throwable) {}
-                    }
-                    return
+            val framed = buildFramed(isCfg, ptsUs, seq, isKeyFrame, b)
+            if (framed == null) {
+                // 加密失败绝不能静默丢帧：真机上会表现为「连上了但一直黑屏、毫无提示」。
+                encFailStreak++
+                if (encFailStreak >= 15 && now - lastEncWarnAt > 5000) {
+                    lastEncWarnAt = now
+                    log("视频加密连续失败 ${encFailStreak} 帧，画面无法下发")
+                    try { broadcastText(JSONObject().put("t", "toast")
+                        .put("s", "手机端视频加密失败，画面无法发送").toString()) } catch (_: Throwable) {}
                 }
-                encFailStreak = 0
-                if (streamClients.isNotEmpty()) {
-                    // 只有非关键帧可以丢：关键帧一丢，主控就再也没有可解码的参考帧（永久黑屏）
-                    streamBroadcast(if (isCfg) 0x03 else 0x01, enc, droppable = !isKeyFrame)
-                } else broadcastBinaryFallback(frame)
+                return
+            }
+            encFailStreak = 0
+            if (streamClients.isNotEmpty()) {
+                // 只有非关键帧可以丢：关键帧一丢，主控就再也没有可解码的参考帧（永久黑屏）
+                val droppable = !isCfg && !isKeyFrame
+                val ptsMs = if (isCfg) 0L else ptsUs / 1000
+                for (s in streamClients) {
+                    try { s.sendFramed(framed, droppable, ptsMs) } catch (e: Exception) {
+                        unregisterStream(s); try { s.close() } catch (_: Exception) {}
+                    }
+                }
+            } else {
+                // 没有 HTTP 下行流（主控以 file:// 打开页面）时走 WS 二进制帧，那边自己加密
+                broadcastBinaryFallback(plainFrame(isCfg, ptsUs, seq, isKeyFrame, b))
             }
         } catch (e: Exception) {
             if (now - lastSendErrLog > 5000) { lastSendErrLog = now; log("视频发送失败：${e.message}") }
         }
+    }
+
+    /**
+     * 组装一帧可直接入队的下行数据：TLV 头(5B) + 加密体。
+     * 布局 [0..5) TLV | [5..17) IV | [17..) 明文(帧头+H.264)，加密后 IV 填在 [5..17)、
+     * 密文就地覆盖 [17..)：整帧只分配一次、只拷一次 H.264（旧实现每帧要拷三次）。
+     */
+    private fun buildFramed(isCfg: Boolean, ptsUs: Long, seq: Int, isKey: Boolean, b: ByteArray): ByteArray? {
+        val head = if (isCfg) 1 else 10
+        val ptLen = head + b.size
+        val key = sessionKey
+        val wire = ByteArray(5 + 12 + ptLen)
+        val tag = if (isCfg) 0x03 else 0x01
+        wire[0] = tag.toByte()
+        wire[17] = tag.toByte()
+        if (!isCfg) {
+            val pts = (ptsUs / 1000).toInt()
+            wire[18] = (pts ushr 24 and 0xff).toByte()
+            wire[19] = (pts ushr 16 and 0xff).toByte()
+            wire[20] = (pts ushr 8 and 0xff).toByte()
+            wire[21] = (pts and 0xff).toByte()
+            wire[22] = (seq ushr 24 and 0xff).toByte()
+            wire[23] = (seq ushr 16 and 0xff).toByte()
+            wire[24] = (seq ushr 8 and 0xff).toByte()
+            wire[25] = (seq and 0xff).toByte()
+            wire[26] = (if (isKey) 1 else 0).toByte()
+        }
+        System.arraycopy(b, 0, wire, 17 + head, b.size)
+        var bodyLen = ptLen
+        if (key != null) {
+            val inPlace = try { Crypt.encryptInPlace(key, wire, 17, ptLen, 5); true } catch (_: Throwable) { false }
+            if (!inPlace) {
+                // 个别实现不支持原地 GCM：退回「另分配一份密文」，宁可多一次拷贝也绝不丢帧
+                val plain = wire.copyOfRange(17, 17 + ptLen)
+                val enc = try { Crypt.encrypt(key, plain) } catch (e: Exception) {
+                    log("数据加密失败：${e.message}")
+                    return null
+                }
+                val alt = ByteArray(5 + enc.size)
+                alt[0] = tag.toByte()
+                System.arraycopy(enc, 0, alt, 5, enc.size)
+                writeTlvLen(alt, enc.size)
+                return alt
+            }
+            bodyLen = 12 + ptLen
+        } else {
+            // 密钥未就绪（未启用加密）：明文前移到 TLV 头之后
+            System.arraycopy(wire, 17, wire, 5, ptLen)
+        }
+        writeTlvLen(wire, bodyLen)
+        return wire
+    }
+
+    private fun writeTlvLen(buf: ByteArray, len: Int) {
+        buf[1] = (len ushr 24 and 0xff).toByte()
+        buf[2] = (len ushr 16 and 0xff).toByte()
+        buf[3] = (len ushr 8 and 0xff).toByte()
+        buf[4] = (len and 0xff).toByte()
+    }
+
+    /** 明文帧（[type][pts][seq][flags][H.264]）：只有 WS 二进制回退路径用得到，由 Sock 负责加密 */
+    private fun plainFrame(isCfg: Boolean, ptsUs: Long, seq: Int, isKey: Boolean, b: ByteArray): ByteArray {
+        val head = if (isCfg) 1 else 10
+        val f = ByteArray(head + b.size)
+        f[0] = if (isCfg) 0x03 else 0x01
+        if (!isCfg) {
+            val pts = (ptsUs / 1000).toInt()
+            f[1] = (pts ushr 24 and 0xff).toByte()
+            f[2] = (pts ushr 16 and 0xff).toByte()
+            f[3] = (pts ushr 8 and 0xff).toByte()
+            f[4] = (pts and 0xff).toByte()
+            f[5] = (seq ushr 24 and 0xff).toByte()
+            f[6] = (seq ushr 16 and 0xff).toByte()
+            f[7] = (seq ushr 8 and 0xff).toByte()
+            f[8] = (seq and 0xff).toByte()
+            f[9] = (if (isKey) 1 else 0).toByte()
+        }
+        System.arraycopy(b, 0, f, head, b.size)
+        return f
     }
 
     fun sendConfigTo(sink: VideoSink) {
@@ -876,46 +964,10 @@ class SessionService : Service() {
         val lag = encoder?.encodeLagMs ?: 0
         val fps = encoder?.outputFps ?: 0
         broadcastText(JSONObject().put("t", "hstat").put("lag", lag).put("fps", fps).toString())
-        autoTuneQuality(lag)
+        // 自动调档已下线：画质/码率只由用户选择决定。之前按「编码排队」自动降码率，
+        // 滑动时排队必然升高，结果越滑越降、越降越糊，方向是反的。
     }
 
-    /**
-     * 编码跟不上时自动降一档，让画面回到「跟手」。
-     * 判据来自 ScreenEncoder 的实测值（排队耗时 + 实际出帧率），不看 Build.MODEL：
-     * 同一个 SoC 在不同系统/温度/分辨率上差异巨大，只有现场数据是准的。
-     * 只降不升（避免来回抖），用户手动改过画质后本次会话不再干预。
-     */
-    private fun autoTuneQuality(lag: Int) {
-        encoder ?: return
-        val now = SystemClock.elapsedRealtime()
-        if (now < autoWarmupAt) return
-        // 只看编码排队，不看「出帧率」：静止页面上系统本身就不产帧（截图里 9fps 是正常的），
-        // 拿它当卡顿判据会误判成「编码跟不上」，把码率白白砍掉——这也是「没降也很糊」帮凶之一。
-        val slow = lag >= 120
-        if (!slow) {
-            lagHighStreak = 0
-            // 连续稳定约 10 秒就往回放一档码率
-            goodStreak++
-            if (goodStreak >= 5 && autoScale < 0.999f && now - lastAutoUpAt > 8000) {
-                goodStreak = 0
-                lastAutoUpAt = now
-                autoScale = minOf(1f, autoScale + 0.25f)
-                encoder?.setAutoScale(autoScale)
-                log("编码已跟上，码率自动恢复到 ${(autoScale * 100).toInt()}%")
-            }
-            return
-        }
-        goodStreak = 0
-        lagHighStreak++
-        if (lagHighStreak < 2 || now - lastAutoDownAt < 8000) return
-        lagHighStreak = 0
-        lastAutoDownAt = now
-        if (autoScale <= 0.55f) return
-        autoScale = maxOf(0.5f, autoScale - 0.2f)
-        encoder?.setAutoScale(autoScale)
-        // 只降码率不换分辨率：重建编码器会黑一下，体验比画面稍糊更差
-        log("编码跟不上，已自动把码率降到 ${(autoScale * 100).toInt()}%（分辨率不变，不会黑屏）")
-    }
     private var lastLagWarnAt = 0L
     private fun warnEncodeLag() {
         val lag = encoder?.encodeLagMs ?: return
@@ -936,20 +988,13 @@ class SessionService : Service() {
 
     /** 画质以被控端设置为准：主控下拉框或手机设置任一处修改都走这里，
      *  重启编码并广播给所有主控，避免网页显示与实际编码不一致。 */
-    fun applyQuality(q: String): Boolean {
+    fun applyQuality(q: String, auto: Boolean = false): Boolean {
         if (q !in QUALITY_PRESETS) return false
         val cur = encoder?.preset ?: Pref.quality
         if (q == cur) return false
         Pref.quality = q
-        // 手动换档后从满码率重新开始自动调节（自动调节只动码率，不动分辨率），
-        // 并给 5 秒预热期：切档瞬间的排队不代表真实编码能力，不能马上又降档
-        autoScale = 1f
-        lagHighStreak = 0
-        goodStreak = 0
-        autoWarmupAt = SystemClock.elapsedRealtime() + 5000
-        encoder?.setAutoScale(1f)
         encoder?.requestRestart(q)
-        broadcastText(JSONObject().put("t", "quality").put("preset", q).toString())
+        broadcastText(JSONObject().put("t", "quality").put("preset", q).put("auto", auto).toString())
         try {
             sendBroadcast(Intent(ACTION_QUALITY).setPackage(packageName).putExtra("quality", q))
         } catch (_: Throwable) {}
@@ -1046,12 +1091,7 @@ class SessionService : Service() {
             "share-clear" -> clearShares()
             // 主控迟迟收不到首帧时请求一个关键帧。只打标记，不重建编码器：
             // 重建会摘挂 VirtualDisplay 的 Surface，MIUI 上挂回后镜像不再刷新（画面卡在最后一帧）
-            // 静止页面上打标记要等新帧才生效，所以顺手捅一下屏幕（制造一次极小重绘），
-            // 否则手机主控就要「点一下画面」才出图。
-            "kf" -> {
-                encoder?.requestKeyframe()
-                pokeScreenForFrame(0)
-            }
+            "kf" -> encoder?.requestKeyframe()
             "ready" -> onClientReady()
             "ping" -> broadcastText(
                 JSONObject().put("t", "pong").put("ts", j.optDouble("ts")).toString()
@@ -1766,13 +1806,18 @@ class SessionService : Service() {
             for (n in miss) reasons.add(if (n == "files") "缺少「所有文件访问」" else "缺少「后台弹出界面」")
             log("打开文件位置缺少权限：${miss.joinToString("/")}（已发通知，点通知可直接授权）")
         }
-        // 后台且没有「后台打开界面」权限：MIUI 会静默吞掉启动请求，与其假装成功让人空等，
-        // 不如直接把路径交给主控复制到剪贴板（用户自己粘到文件管理器里就能定位）。
-        val overlayOk = try { Settings.canDrawOverlays(this) } catch (_: Throwable) { false }
-        if (!isAppForeground() && !overlayOk) {
+        // 不在应用内时，系统（尤其 MIUI）会静默吞掉启动请求且 startActivity 不抛异常，
+        // 结果就是主控提示「已在手机上打开」而手机毫无反应。所以只要不在前台，
+        // 就直接把路径交给主控复制到剪贴板，让用户自己粘到文件管理器里定位。
+        if (!isAppForeground()) {
+            // 主控会把路径复制到自己的剪贴板，手机这边也写一份，两端直接都有
+            try {
+                lastSelfClip = absolute; lastSelfClipAt = SystemClock.elapsedRealtime()
+                ClipboardBridge.write(this, absolute)
+            } catch (_: Throwable) {}
             broadcastText(JSONObject().put("t", "open-dir-result").put("ok", false)
                 .put("path", absolute).put("clip", true).put("error", "").toString())
-            log("后台打开界面被系统限制：已把路径交给主控复制（$absolute）")
+            log("不在应用内：路径已复制到两端剪贴板（$absolute）")
             return
         }
         try {
@@ -2192,7 +2237,7 @@ class SessionService : Service() {
             }
             val dir = resolveFs(path)
             if (dir == null || !dir.isDirectory) {
-                broadcastText(JSONObject().put("t", "fs-err").put("code", "notfound").put("s", "目录不存在或超出范围").toString())
+                broadcastText(JSONObject().put("t", "fs-err").put("code", "notfound").put("s", "路径不存在：$path").toString())
                 return@thread
             }
             val arr = JSONArray()

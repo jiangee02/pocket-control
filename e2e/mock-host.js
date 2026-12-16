@@ -18,7 +18,7 @@ const PIN = "123456";
 const SALT = crypto.randomBytes(16);
 const KEY = crypto.pbkdf2Sync(PIN, SALT, 200000, 32, "sha256");
 
-let quality = "orig";   // hello / vid-start 携带 quality
+let quality = "high";   // hello / vid-start 携带 quality
 let dlIdMock = 0;       // 手机→主控 文件 id
 let upMock = null;      // 主控→手机 上传元信息
 let lastUpMock = null;  // 最近一次保存结果（重连后补发 file-up-end 时重放，模拟真机幂等回执）
@@ -157,12 +157,23 @@ function sendConfigTo(s) {
 function sendConfig() {
   if (cfgNalu) streamSend(0x03, wrapBin(Buffer.concat([Buffer.from([3]), cfgNalu])));
 }
+let seq = 0;
 function sendFrame(s, h264) {
   s.pts = (s.pts || 0) + 33;
-  const h = Buffer.alloc(5);
+  // 帧头：[0x01][pts 4B][seq 4B][flags 1B]，bit0=关键帧（与 SessionService.buildFramed 一致）
+  const h = Buffer.alloc(10);
   h[0] = 1;
   h.writeUInt32BE(s.pts >>> 0, 1);
+  h.writeUInt32BE(seq++ >>> 0, 5);
+  h[9] = isKeyNalu(h264) ? 1 : 0;
   writeStream(s, 0x01, wrapBin(Buffer.concat([h, h264])));
+}
+/** 直接扫起始码判断是否带 IDR（mock 数据由文件切出来，用扫描最省事） */
+function isKeyNalu(buf) {
+  for (let i = 0; i + 3 < buf.length; i++) {
+    if (buf[i] === 0 && buf[i+1] === 0 && buf[i+2] === 1 && (buf[i+3] & 0x1f) === 5) return true;
+  }
+  return false;
 }
 function broadcastText(json) { streamSend(0x10, Buffer.from(wrapText(json), "utf8")); }
 // 模拟被控端上报「输入框位置」：顶部一条搜索框 + 中间一个输入框（归一化坐标）

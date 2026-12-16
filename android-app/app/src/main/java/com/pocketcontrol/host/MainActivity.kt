@@ -39,7 +39,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val SHIZUKU_REQ = 7001
-        private val QUALITIES = arrayOf("low", "mid", "high", "orig")
+        private val QUALITIES = arrayOf("low", "mid", "high")
     }
 
     private lateinit var btnShizuku: Button
@@ -156,7 +156,7 @@ class MainActivity : AppCompatActivity() {
         // ---- 设置初始化 ----
         spQuality.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item,
-            arrayOf("流畅（省流）", "均衡 720p", "高清 1080p", "原画（最高）")
+            arrayOf("流畅（省流）", "均衡 720p", "高清 1080p")
         )
         spQuality.setSelection(QUALITIES.indexOf(Pref.quality).coerceAtLeast(0))
         spQuality.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
